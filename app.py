@@ -55,6 +55,7 @@ class App:
         self.conversations = Conversations(self.settings.directory)
         self.journal = workspace_state.Journal(self.conversations, self.settings.directory)
         self.project_folder = None
+        self.history_scope = None
         self.files = []
         self.snapshots = {}
         self.edits = {}
@@ -72,11 +73,15 @@ class App:
         self.draft_after = None
         self.close_requested = False
         self.search_results = {}
+        self.chat_matches = {}
+        self.match_query = ""
         self.threads = {}
+        self.pinned_threads = set()
         self.selected_thread = None
         self.recent_folders = []
         self.earliest_entry = None
         self.has_earlier = False
+        self.has_later = False
         self.imported_thread = False
         self.share_import = tk.BooleanVar(value=False)
         self.share_index = tk.BooleanVar(value=False)
@@ -148,7 +153,7 @@ class App:
         self.build_workspace(body)
         self.build_composer(body)
         window.bind("<Control-o>", lambda event: self.folder_button.invoke())
-        window.bind("<Control-f>", lambda event: self.thread_search.focus_set())
+        window.bind("<Control-f>", lambda event: self.chat_search_button.invoke())
         window.bind("<Control-n>", lambda event: self.new_thread_button.invoke())
         window.bind("<Escape>", lambda event: self.tabs.select(self.chat_tab))
 
@@ -171,6 +176,8 @@ class App:
         ttk.Label(sidebar, text="Find a chat by title", style="Sidebar.TLabel").pack(anchor="w", pady=(13, 3))
         self.thread_search = ttk.Entry(sidebar, textvariable=self.thread_query)
         self.thread_search.pack(fill="x", pady=(0, 5))
+        self.chat_search_button = ttk.Button(sidebar, text="Search all chats", command=self.open_chat_search)
+        self.chat_search_button.pack(fill="x", pady=(0, 5))
         listing = ttk.Frame(sidebar, style="Sidebar.TFrame")
         listing.pack(fill="both", expand=True)
         scroll = ttk.Scrollbar(listing, orient="vertical")
@@ -192,6 +199,7 @@ class App:
         self.chats_menu.add_separator()
         self.chats_menu.add_command(label="Export transcript...", command=self.export_conversation)
         self.chats_menu.add_command(label="Copy last reply", command=self.copy_latest_reply)
+        self.chats_menu.add_command(label="Pin chat", command=self.toggle_pin)
 
         self.account_row = ttk.Frame(sidebar, style="Sidebar.TFrame")
         self.account_row.pack(fill="x")
@@ -248,8 +256,9 @@ class App:
         self.tabs.bind("<<NotebookTabChanged>>", self.view_changed)
         self.chat_tab = ttk.Frame(self.tabs)
         self.tabs.add(self.chat_tab, text="Chat")
-        self.older_button = ttk.Button(self.chat_tab, text="Load earlier messages", command=self.load_earlier)
-        self.older_button.pack(anchor="center", pady=(0, 5))
+        self.history_nav = ttk.Frame(self.chat_tab)
+        self.older_button = ttk.Button(self.history_nav, text="Load earlier messages", command=self.load_earlier)
+        self.latest_button = ttk.Button(self.history_nav, text="Latest messages", command=self.show_latest)
         message_area = ttk.Frame(self.chat_tab)
         message_area.pack(fill="both", expand=True)
         self.transcript = self.text_view(message_area, height=7, flat=True)
@@ -259,6 +268,7 @@ class App:
         self.transcript.tag_configure("user", background="#edf2ff", lmargin1=16, lmargin2=16, rmargin=14)
         self.transcript.tag_configure("assistant", lmargin1=16, lmargin2=16, rmargin=14)
         self.transcript.tag_configure("activity", foreground="#59657e", lmargin1=16, lmargin2=16, rmargin=14)
+        self.transcript.tag_configure("search_hit", background="#ffe6a0", foreground="#302500")
         self.welcome = ttk.Frame(message_area)
         self.welcome_title = tk.StringVar()
         self.welcome_hint = tk.StringVar()
@@ -325,6 +335,40 @@ class App:
         self.git_output = self.text_view(self.git_tab, height=7, fixed=True)
         self.git_output.pack(fill="both", expand=True)
         self.build_project_search()
+        self.build_chat_search()
+
+    def build_chat_search(self):
+        self.chat_search_tab = ttk.Frame(self.tabs, padding=2)
+        self.tabs.add(self.chat_search_tab, text="Search chats")
+        controls = ttk.Frame(self.chat_search_tab)
+        controls.pack(fill="x", pady=(0, 7))
+        self.chat_query = tk.StringVar()
+        self.chat_search_entry = ttk.Entry(controls, textvariable=self.chat_query)
+        self.chat_search_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.chat_scope_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(controls, text="Current workspace only", variable=self.chat_scope_only).pack(side="left")
+        self.find_chats_button = ttk.Button(controls, text="Search", command=self.find_chats)
+        self.find_chats_button.pack(side="right", padx=(6, 0))
+        self.chat_search_entry.bind("<Return>", lambda event: self.find_chats_button.invoke())
+        panel = ttk.Frame(self.chat_search_tab)
+        panel.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(panel)
+        scroll.pack(side="right", fill="y")
+        self.chat_result_tree = ttk.Treeview(
+            panel, columns=("workspace", "match"), show="tree headings", selectmode="browse", yscrollcommand=scroll.set,
+        )
+        for column, heading, width, minimum in (
+            ("#0", "Conversation", 170, 90), ("workspace", "Workspace", 108, 62), ("match", "Match", 230, 80),
+        ):
+            self.chat_result_tree.heading(column, text=heading)
+            self.chat_result_tree.column(column, width=width, minwidth=minimum)
+        self.chat_result_tree.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=self.chat_result_tree.yview)
+        self.open_hit_button = ttk.Button(self.chat_search_tab, text="Open match", command=self.open_chat_match)
+        self.open_hit_button.pack(anchor="e", pady=(6, 0))
+        self.chat_result_tree.bind("<<TreeviewSelect>>", lambda event: self.update_controls())
+        self.chat_result_tree.bind("<Double-1>", lambda event: self.open_hit_button.invoke())
+        self.chat_result_tree.bind("<Return>", lambda event: self.open_hit_button.invoke())
 
     def build_project_search(self):
         self.project_search_tab = ttk.Frame(self.tabs, padding=2)
@@ -490,6 +534,7 @@ class App:
         active = self.tabs.select()
         title = {str(self.review): "Review proposed changes", str(self.git_tab): "Project changes",
                  str(self.project_search_tab): "Search project",
+                 str(self.chat_search_tab): "Search chats",
                  str(self.terminal_tab): "Command output"}.get(active, "")
         self.view_heading.set(title)
 
@@ -529,7 +574,7 @@ class App:
             (self.connect, not self.busy),
             (self.cancel, self.signing_in),
             (self.folder_button, not self.busy),
-            (self.general_button, has_project and not self.busy),
+            (self.general_button, (has_project or self.history_scope is not None) and not self.busy),
             (self.tools_button, not self.busy),
             (self.file_button, (has_project or signed_in) and not self.busy and not self.organize_mode),
             (self.context_button, chat_ready),
@@ -542,6 +587,10 @@ class App:
             (self.chats_button, chat_ready),
             (self.thread_search, chat_ready),
             (self.older_button, chat_ready and self.has_earlier),
+            (self.latest_button, chat_ready and self.has_later),
+            (self.chat_search_button, chat_ready),
+            (self.find_chats_button, chat_ready),
+            (self.open_hit_button, chat_ready and bool(self.chat_result_tree.selection())),
             (self.add_suggested, ready and bool(self.suggested)),
             (self.run_command, ready and self.suggested_command is not None and not self.edits and not self.suggested),
             (self.skip_action_button, ready and (bool(self.suggested) or self.suggested_command is not None)),
@@ -557,8 +606,9 @@ class App:
             widget.state(["!disabled"] if self.project_folder is not None and not self.busy else ["disabled"])
         selected = chat_ready and self.active_thread() is not None
         self.chats_menu.entryconfigure(0, state="normal" if chat_ready else "disabled")
-        for entry in (2, 3, 5, 6):
+        for entry in (2, 3, 5, 6, 7):
             self.chats_menu.entryconfigure(entry, state="normal" if selected else "disabled")
+        self.chats_menu.entryconfigure(7, label="Unpin chat" if self.active_thread() in self.pinned_threads else "Pin chat")
         self.tools_menu.entryconfigure(0, state="normal" if has_project else "disabled")
         self.tools_menu.entryconfigure(1, state="normal" if self.command_output else "disabled")
         self.tools_menu.entryconfigure(2, state="normal" if ready and not self.task_run else "disabled")
@@ -583,11 +633,16 @@ class App:
             self.review_moves_button.pack(side="left", padx=(0, 6))
         else:
             self.review_moves_button.pack_forget()
-        if self.has_earlier:
-            if not self.older_button.winfo_manager():
-                self.older_button.pack(anchor="center", pady=(0, 5), before=self.welcome.master)
+        for widget, visible in ((self.older_button, self.has_earlier), (self.latest_button, self.has_later)):
+            if visible:
+                widget.pack(side="left", padx=(0, 5))
+            else:
+                widget.pack_forget()
+        if self.has_earlier or self.has_later:
+            if not self.history_nav.winfo_manager():
+                self.history_nav.pack(anchor="center", pady=(0, 5), before=self.welcome.master)
         else:
-            self.older_button.pack_forget()
+            self.history_nav.pack_forget()
         self.update_account_controls()
         self.update_task_controls()
         self.refresh_context()
@@ -767,9 +822,12 @@ class App:
             self.model.current(0)
             self.load_accounts(self.session.account)
             if not old_session or old_session.account.client_id != self.session.account.client_id:
+                self.history_scope = None
                 self.clear_files()
+                self.show_chat_matches([])
+                self.chat_query.set("")
             self.load_recent_projects()
-            if self.project_folder is None:
+            if self.project_folder is None and self.history_scope is None:
                 for path in self.recent_folders:
                     if Path(path).is_dir():
                         self.open_project(path)
@@ -791,7 +849,10 @@ class App:
         self.changing_account = False
         self.plan_text.set("")
         self.model.set("Choose a model")
+        self.history_scope = None
         self.clear_files()
+        self.show_chat_matches([])
+        self.chat_query.set("")
         self.load_recent_projects()
         self.load_threads()
 
@@ -896,13 +957,16 @@ class App:
             self.status.set("Could not restore project progress. {}".format(error))
 
     def conversation_scope(self):
-        return self.project_folder if self.project_folder is not None else GENERAL_CHAT
+        return self.project_folder or self.history_scope or GENERAL_CHAT
 
     def load_threads(self, active=None):
         self.threads = {}
+        self.pinned_threads = set()
         if self.session:
-            rows = self.conversations.list(self.session.account.client_id, self.conversation_scope())
+            account, scope = self.session.account.client_id, self.conversation_scope()
+            rows = self.conversations.list(account, scope)
             self.threads = dict(rows)
+            self.pinned_threads = self.conversations.pins(account, scope)
         self.selected_thread = active if active in self.threads else next(iter(self.threads), None)
         self.filter_threads()
         self.switch_thread()
@@ -912,8 +976,10 @@ class App:
         if displayed:
             self.thread_picker.delete(*displayed)
         query = self.thread_query.get().strip().casefold()
-        for identifier, title in self.threads.items():
+        for identifier, title in sorted(self.threads.items(), key=lambda item: item[0] not in self.pinned_threads):
             if query in title.casefold():
+                if identifier in self.pinned_threads:
+                    title = "★ " + title
                 self.thread_picker.insert("", "end", iid=identifier, text=title)
         if self.selected_thread and self.thread_picker.exists(self.selected_thread):
             self.thread_picker.selection_set(self.selected_thread)
@@ -961,31 +1027,41 @@ class App:
         widget.insert("1.0", value)
         widget.configure(state="disabled")
 
-    def show_thread(self):
+    def show_thread(self, *, anchor=None, query=""):
         thread = self.active_thread()
-        rows = self.conversations.page(thread, limit=51) if thread else []
-        self.has_earlier = len(rows) > 50
-        rows = rows[-50:]
+        rows = []
+        self.has_later = False
+        if anchor is not None:
+            rows, self.has_earlier, self.has_later = self.conversations.around(thread, anchor)
+        if not rows:
+            rows = self.conversations.page(thread, limit=51) if thread else []
+            self.has_earlier = len(rows) > 50
+            rows = rows[-50:]
         self.earliest_entry = rows[0][0] if rows else None
-        heading = self.threads.get(thread, "New chat")
-        if self.imported_thread:
-            heading += " · Imported"
-        self.thread_heading.set(heading)
+        self.update_thread_heading()
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
         if rows or self.pending_prompt or (self.task_run and self.task_run.requesting):
             self.welcome.place_forget()
-            self.write_messages("end-1c", rows)
+            hit = self.write_history(rows, anchor, query)
             if self.pending_prompt:
                 self.write_messages("end-1c", [(None, "You", self.pending_prompt)])
             if self.live_reply and self.live_reply.text:
                 self.write_messages("end-1c", [(None, "Assistant", self.live_reply.text)])
             elif self.pending_prompt or (self.task_run and self.task_run.requesting):
                 self.transcript.insert("end-1c", "Waiting for a response...\n", "activity")
-            self.transcript.see("end")
+            self.transcript.see(hit or "end")
         else:
             self.show_welcome()
         self.transcript.configure(state="disabled")
+
+    def update_thread_heading(self):
+        heading = self.threads.get(self.active_thread(), "New chat")
+        if self.imported_thread:
+            heading += " · Imported"
+        if self.history_scope:
+            heading += " · Saved history"
+        self.thread_heading.set(heading)
 
     def show_welcome(self):
         self.welcome.place(relx=0.5, rely=0.42, anchor="center", relwidth=0.92)
@@ -1009,6 +1085,30 @@ class App:
             chunks.extend((role + "\n", ("speaker", align), text + "\n", ("message", align)))
         if chunks:
             self.transcript.insert(position, *chunks)
+
+    def write_history(self, rows, anchor, query):
+        index = next((i for i, row in enumerate(rows) if row[0] == anchor), None)
+        if index is None:
+            self.write_messages("end-1c", rows)
+            return None
+        self.write_messages("end-1c", rows[:index])
+        start = self.transcript.index("end-1c")
+        self.write_messages("end-1c", rows[index:index + 1])
+        end = self.transcript.index("end-1c")
+        self.write_messages("end-1c", rows[index + 1:])
+        size = tk.IntVar(value=0)
+        body = self.transcript.index("{} + 1 lines linestart".format(start))
+        hit = self.transcript.search(query, body, stopindex=end, nocase=True, count=size) if query else ""
+        if hit and size.get():
+            self.transcript.tag_add("search_hit", hit, "{} + {} chars".format(hit, size.get()))
+        else:
+            hit = start
+            self.transcript.tag_add("search_hit", start, "{} lineend".format(start))
+        return hit
+
+    def show_latest(self):
+        self.show_thread()
+        self.update_controls()
 
     def load_earlier(self):
         rows = self.conversations.page(self.active_thread(), before=self.earliest_entry, limit=51)
@@ -1054,9 +1154,83 @@ class App:
                 self.conversations.rename(thread, name)
                 self.threads[thread] = name
                 self.filter_threads()
-                self.thread_heading.set(name + (" · Imported" if self.imported_thread else ""))
+                self.update_thread_heading()
             except sqlite3.Error as error:
                 self.status.set(str(error))
+
+    def toggle_pin(self):
+        thread = self.active_thread()
+        pin = thread not in self.pinned_threads
+        try:
+            self.conversations.pin(thread, pin)
+            if pin:
+                self.pinned_threads.add(thread)
+            else:
+                self.pinned_threads.discard(thread)
+            self.filter_threads()
+            self.update_controls()
+            self.status.set("Chat pinned." if pin else "Chat unpinned.")
+        except sqlite3.Error as error:
+            self.status.set(str(error))
+
+    def open_chat_search(self):
+        self.tabs.select(self.chat_search_tab)
+        self.chat_search_entry.focus_set()
+
+    def find_chats(self):
+        account = self.session.account.client_id
+        query = self.chat_query.get().strip()
+        folder = self.conversation_scope() if self.chat_scope_only.get() else None
+
+        def show(matches):
+            self.match_query = query
+            self.show_chat_matches(matches)
+            if matches:
+                self.status.set("{} saved chat matches. Open a match to see it in context.".format(len(matches)))
+            else:
+                self.status.set("No saved chats matched the search.")
+
+        self.work("Searching chats on this PC…", lambda: self.conversations.search(account, query, folder), show)
+
+    def show_chat_matches(self, matches):
+        children = self.chat_result_tree.get_children()
+        if children:
+            self.chat_result_tree.delete(*children)
+        self.chat_matches.clear()
+        for match in matches:
+            folder = "General chat" if match.folder == GENERAL_CHAT else Path(match.folder).name or match.folder
+            row = self.chat_result_tree.insert(
+                "", "end", text=match.title, values=(folder, "{} · {}".format(match.role, match.excerpt)),
+            )
+            self.chat_matches[row] = match
+
+    def open_chat_match(self):
+        selection = self.chat_result_tree.selection()
+        if not selection:
+            return
+        match = self.chat_matches.get(selection[0])
+        if not match:
+            return
+        current = os.path.normcase(str(self.conversation_scope()))
+        if match.folder == current:
+            if self.active_thread() != match.thread:
+                self.load_threads(match.thread)
+        elif match.folder == GENERAL_CHAT:
+            self.open_general_chat(active=match.thread)
+        elif Path(match.folder).is_dir():
+            self.open_project(match.folder, active=match.thread)
+        else:
+            self.open_general_chat(active=match.thread, archive=match.folder)
+        if self.active_thread() != match.thread:
+            self.status.set("This conversation is no longer available.")
+            return
+        self.tabs.select(self.chat_tab)
+        self.show_thread(anchor=match.entry, query=self.match_query)
+        self.update_controls()
+        if self.history_scope:
+            self.status.set("Opened saved history. The original project folder is unavailable.")
+        else:
+            self.status.set("Opened the matching chat message." if match.entry is not None else "Opened the matching chat.")
 
     def export_conversation(self):
         thread = self.active_thread()
@@ -1164,6 +1338,8 @@ class App:
         self.recent_picker["values"] = self.recent_folders
         if self.project_folder:
             self.recent_picker.set(self.project_folder.name or str(self.project_folder))
+        elif self.history_scope:
+            self.recent_picker.set("Saved project history")
         else:
             self.recent_picker.set("No project open")
 
@@ -1177,18 +1353,19 @@ class App:
         if selected:
             self.open_project(selected)
 
-    def open_general_chat(self):
+    def open_general_chat(self, *, active=None, archive=None):
         self.project_folder = None
+        self.history_scope = archive
         self.organize_mode = False
         self.task_mode.set(False)
         self.share_index.set(False)
         self.thread_query.set("")
         self.load_recent_projects()
-        self.load_threads()
-        self.status.set("General chat is ready.")
+        self.load_threads(active)
+        self.status.set("Saved project chats opened." if archive else "General chat is ready.")
         self.prompt.focus_set()
 
-    def open_project(self, selected):
+    def open_project(self, selected, *, active=None):
         folder = Path(selected)
         if not folder.is_dir():
             self.status.set("That folder is unavailable. Choose another project folder.")
@@ -1198,6 +1375,7 @@ class App:
             if self.session:
                 self.conversations.remember_project(self.session.account.client_id, folder)
             self.project_folder = folder
+            self.history_scope = None
             self.show_search_results([])
             self.organize_mode = False
             self.search_web.set(False)
@@ -1207,7 +1385,7 @@ class App:
             self.share_index.set(False)
             self.thread_query.set("")
             self.load_recent_projects()
-            self.load_threads()
+            self.load_threads(active)
             if not (self.task_run or self.edits or self.moves or self.suggested or self.suggested_command):
                 self.status.set("Choose files, share filenames for discovery, or start with a question.")
             self.update_controls()

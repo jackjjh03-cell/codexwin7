@@ -303,6 +303,49 @@ class GeneralChatTools(unittest.TestCase):
             self.assertIn("## Assistant\n\nFinal answer\n", result)
             self.assertEqual(store.latest_reply(thread), "Final answer")
 
+    def test_chat_search_keeps_accounts_separate_and_finds_unicode_message_text(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = Conversations(root)
+            general = store.create("account", GENERAL_CHAT, "Straße overview")
+            project_chat = store.create("account", root, "Project chat")
+            other = store.create("another", root, "Straße private")
+            store.append(project_chat, ("Assistant", "The example address is Straße 42."))
+            store.append(other, ("Assistant", "Private Straße message"))
+            results = store.search("account", "STRASSE")
+            self.assertEqual([match.thread for match in results], [general, project_chat])
+            self.assertIsNone(results[0].entry)
+            self.assertEqual(results[1].role, "Assistant")
+            self.assertIn("Straße 42", results[1].excerpt)
+            self.assertEqual(store.search("account", "STRASSE", GENERAL_CHAT), results[:1])
+            self.assertEqual(store.search("account", "%"), [])
+
+    def test_old_search_match_opens_a_window_around_the_message(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = Conversations(Path(temporary))
+            thread = store.create("account", GENERAL_CHAT, "Long chat")
+            store.append(thread, *(("You", "Item {}".format(i)) for i in range(120)))
+            [match] = store.search("account", "Item 32")
+            rows, earlier, later = store.around(thread, match.entry)
+            self.assertTrue(earlier and later)
+            self.assertEqual(rows[25][2], "Item 32")
+            self.assertNotIn("Item 119", [row[2] for row in rows])
+            separate = store.create("account", GENERAL_CHAT, "Separate chat")
+            self.assertEqual(store.around(separate, match.entry), ([], False, False))
+
+    def test_pins_persist_and_are_scoped_to_the_conversation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            store = Conversations(folder)
+            thread = store.create("account", folder, "Pinned project")
+            store.pin(thread, True)
+            reopened = Conversations(folder)
+            self.assertEqual(reopened.pins("account", folder), {thread})
+            self.assertEqual(reopened.pins("another", folder), set())
+            self.assertEqual(reopened.pins("account", GENERAL_CHAT), set())
+            reopened.pin(thread, False)
+            self.assertEqual(reopened.pins("account", folder), set())
+
     def test_files_become_only_the_expected_message_parts(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

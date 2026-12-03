@@ -5,10 +5,22 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import dataclass
+from typing import Optional
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 CONTEXT_LIMIT = 24_000
 GENERAL_CHAT = "@general-chat"
+
+
+@dataclass(frozen=True)
+class ChatMatch:
+    thread: str
+    folder: str
+    title: str
+    entry: Optional[int]
+    role: str
+    excerpt: str
 
 
 class Conversations:
@@ -62,6 +74,9 @@ class Conversations:
                     text TEXT NOT NULL,
                     PRIMARY KEY (account, folder, thread)
                 );
+                CREATE TABLE IF NOT EXISTS conversation_pins (
+                    thread TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE
+                );
             """)
 
     def connect(self):
@@ -75,6 +90,45 @@ class Conversations:
                 "SELECT id, title FROM threads WHERE account = ? AND folder = ? ORDER BY rowid DESC",
                 (account, os.path.normcase(str(folder))),
             ).fetchall()
+
+    def pins(self, account, folder):
+        with closing(self.connect()) as db:
+            return {row[0] for row in db.execute(
+                "SELECT t.id FROM threads t JOIN conversation_pins p ON p.thread=t.id WHERE t.account=? AND t.folder=?",
+                (account, os.path.normcase(str(folder))),
+            )}
+
+    def pin(self, thread, enabled):
+        with closing(self.connect()) as db, db:
+            if enabled:
+                db.execute("INSERT OR IGNORE INTO conversation_pins VALUES (?)", (thread,))
+            else:
+                db.execute("DELETE FROM conversation_pins WHERE thread=?", (thread,))
+
+    def search(self, account, query, folder=None, limit=80):
+        needle = query.strip().casefold()
+        if not needle:
+            raise ValueError("Enter a title or some message text to find.")
+        scope = None if folder is None else os.path.normcase(str(folder))
+        with closing(self.connect()) as db:
+            db.create_function("fold", 1, str.casefold, deterministic=True)
+            titles = db.execute(
+                """SELECT id, folder, title FROM threads
+                   WHERE account=? AND (? IS NULL OR folder=?) AND instr(fold(title), ?) > 0
+                   ORDER BY rowid DESC LIMIT ?""",
+                (account, scope, scope, needle, limit),
+            ).fetchall()
+            messages = db.execute(
+                """SELECT t.id, t.folder, t.title, e.id, e.role, e.text
+                   FROM threads t JOIN entries e ON e.thread=t.id
+                   WHERE t.account=? AND (? IS NULL OR t.folder=?) AND instr(fold(e.text), ?) > 0
+                   ORDER BY e.id DESC LIMIT ?""",
+                (account, scope, scope, needle, max(0, limit - len(titles))),
+            )
+            results = [ChatMatch(thread, folder, title, None, "Title", title) for thread, folder, title in titles]
+            results.extend(ChatMatch(thread, folder, title, entry, role, match_excerpt(text, needle))
+                           for thread, folder, title, entry, role, text in messages)
+        return results
 
     def create(self, account, folder, title, *, draft=None):
         thread = uuid4().hex
@@ -228,6 +282,20 @@ class Conversations:
             ).fetchall()
         return list(reversed(rows))
 
+    def around(self, thread, entry):
+        with closing(self.connect()) as db:
+            older = db.execute(
+                "SELECT id,role,text FROM entries WHERE thread=? AND id<=? ORDER BY id DESC LIMIT 27",
+                (thread, entry),
+            ).fetchall()
+            if not older or older[0][0] != entry:
+                return [], False, False
+            newer = db.execute(
+                "SELECT id,role,text FROM entries WHERE thread=? AND id>? ORDER BY id LIMIT 26",
+                (thread, entry),
+            ).fetchall()
+        return list(reversed(older[:26])) + newer[:25], len(older) > 26, len(newer) > 25
+
     def read(self, thread, limit=50):
         return [(role, text) for _, role, text in self.page(thread, limit=limit)]
 
@@ -240,3 +308,18 @@ class Conversations:
             messages.append({"speaker": role, "text": text[-remaining:]})
             remaining -= len(messages[-1]["text"])
         return list(reversed(messages))
+
+
+def match_excerpt(text, needle):
+    folded = text.casefold()
+    position = folded.find(needle)
+    if len(folded) != len(text):
+        length = 0
+        for index, character in enumerate(text):
+            length += len(character.casefold())
+            if length > position:
+                position = index
+                break
+    start, end = max(0, position - 28), min(len(text), position + len(needle) + 70)
+    excerpt = " ".join(text[start:end].split())
+    return ("…" if start else "") + excerpt + ("…" if end < len(text) else "")

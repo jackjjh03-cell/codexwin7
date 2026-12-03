@@ -4,7 +4,7 @@ Project File Assistant is an independent desktop client for working in a local p
 
 ## Start
 
-1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.10.0.zip).
+1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.11.0.zip).
 2. On Windows 7 SP1, install [Python 3.8.10](https://www.python.org/downloads/release/python-3810/). Choose the installer that matches Windows, 32-bit or 64-bit. Keep Python Launcher and Tcl/Tk enabled.
 3. Double-click `Start.cmd`. On first launch it sets up a private environment using the libraries included in the release ZIP. A Git checkout downloads those libraries through pip.
 4. Click **Continue with ChatGPT** and finish the sign-in prompt in your browser. The app uses your eligible ChatGPT plan or credits.
@@ -51,7 +51,7 @@ Under **Tools**, you can open the project in Explorer or choose a local file or 
 
 ## Chat history
 
-Your conversations in this app are saved on this PC by account and project. Search by title in the sidebar, or use **Load earlier messages** to read more of a conversation.
+Your conversations in this app are saved on this PC by account and project. **Search all chats** or **Ctrl+F** finds titles and message text locally. Open a result to jump to the match, even in older messages or saved chats whose project folder is unavailable. Use **Latest messages** to return to the newest part of the conversation. **Chat options → Pin chat** keeps a conversation near the top of its workspace sidebar.
 
 **Chat options** can copy the last reply or export the full transcript as Markdown or plain text. Exports contain messages and local action notes. They exclude unsent drafts and the contents of attached files.
 
