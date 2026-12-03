@@ -12,9 +12,11 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import build_opener, ProxyHandler
+from zipfile import ZipFile
 
 import rsa
 
+import chat_import
 import commands
 import project
 import service
@@ -124,6 +126,53 @@ class Workflows(unittest.TestCase):
             result = commands.run([sys.executable, "-c", "print(open('check.txt').read())"], folder)
             self.assertIn("Exit code 0", result)
             self.assertIn("command ran in project", result)
+
+
+class ChatHistoryImport(unittest.TestCase):
+    @staticmethod
+    def record():
+        def node(role, text, parent=None, hidden=False):
+            return {"parent": parent, "message": {"author": {"role": role},
+                    "content": {"parts": [text, {"content_type": "image_asset_pointer"}]},
+                    "metadata": {"is_visually_hidden_from_conversation": hidden}}}
+
+        return {
+            "id": "exported-1", "title": "Trip notes", "current_node": "answer",
+            "mapping": {
+                "prompt": node("user", "Plan a route"),
+                "unused": node("assistant", "An unused branch", "prompt"),
+                "hidden": node("assistant", "Hidden text", "prompt", hidden=True),
+                "answer": node("assistant", "Take the train", "hidden"),
+            },
+        }
+
+    def test_numbered_zip_preserves_only_visible_messages_in_active_branch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            path = folder / "export.zip"
+            with ZipFile(path, "w") as archive:
+                archive.writestr("export/conversations-001.json", json.dumps([self.record()]))
+                archive.writestr("chat.html", "<html/>")
+            [chat] = chat_import.load_export(path)
+        self.assertEqual(chat.title, "Trip notes")
+        self.assertEqual(chat.entries, (("You", "Plan a route"), ("Assistant", "Take the train")))
+
+    def test_import_is_idempotent_and_requires_opt_in_for_model_context(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            store = Conversations(folder)
+            chat = chat_import.read_chat(self.record())
+            [thread] = store.import_chats("account", folder, [chat])
+            self.assertTrue(store.is_imported(thread))
+            self.assertEqual(store.import_chats("account", folder, [chat]), [])
+            self.assertEqual(store.list("different account", folder), [])
+            store.append(thread, ("You", "A new local message"))
+            self.assertEqual(store.context(thread), [{"speaker": "You", "text": "A new local message"}])
+            self.assertEqual(store.context(thread, include_imported=True)[0]["text"], "Plan a route")
+            newest = store.page(thread, limit=1)[0]
+            self.assertEqual(store.page(thread, before=newest[0], limit=1)[0][2], "Take the train")
+            store.delete(thread)
+            self.assertFalse(store.is_imported(thread))
 
 
 class SignIn(unittest.TestCase):
