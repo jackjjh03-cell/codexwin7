@@ -4,7 +4,7 @@ Project File Assistant is an independent desktop client for working in a local p
 
 ## Start
 
-1. Download and extract the Windows ZIP from [Releases](https://github.com/jackjjh03-cell/codexwin7/releases).
+1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows.zip).
 2. On Windows 7 SP1, install [Python 3.8.10](https://www.python.org/downloads/release/python-3810/). Choose the installer that matches Windows, 32-bit or 64-bit. Keep Python Launcher and Tcl/Tk enabled.
 3. Double-click `Start.cmd`. On first launch it sets up a private environment using the libraries included in the release ZIP. A Git checkout downloads those libraries through pip.
 4. Click **Continue with ChatGPT** and finish the sign-in prompt in your browser. The app uses your eligible ChatGPT plan or credits.
