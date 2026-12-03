@@ -9,17 +9,21 @@ import shutil
 import stat
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import Optional
 
 FILE_LIMIT = 96 * 1024
 TOTAL_LIMIT = 256 * 1024
 COUNT_LIMIT = 16
+INDEX_LIMIT = 350
+SKIP_DIRECTORIES = {"node_modules", "vendor", "__pycache__", "dist", "build", "target", "venv"}
+SKIP_SUFFIXES = {".exe", ".dll", ".bin", ".zip", ".pdf", ".png", ".jpg", ".gif", ".ico", ".pem", ".key", ".pfx"}
 
 
 @dataclass(frozen=True)
 class Snapshot:
     path: Path
-    raw: bytes
+    raw: Optional[bytes]
     text: str
 
 
@@ -35,7 +39,7 @@ def inspect_path(path, *, directory=False):
         ))
 
 
-def checked_path(root, path):
+def checked_path(root, path, *, new=False):
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("Choose a file inside your project folder.")
     try:
@@ -46,13 +50,66 @@ def checked_path(root, path):
         raise ValueError("Choose an ordinary file inside your project folder.")
     for parent in reversed(path.parents):
         inspect_path(parent, directory=True)
+    if new:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return relative.as_posix()
+        raise ValueError("A file already exists at that path.")
     inspect_path(path)
     return relative.as_posix()
 
 
+def relative_file(root, name):
+    if not isinstance(name, str) or not name or len(name) > 512:
+        raise ValueError("Use a project-relative file path.")
+    parts = name.split("/")
+    if any(
+        not part or part in (".", "..") or part.endswith((".", " "))
+        or any(character in '<>:"\\|?*' or not character.isprintable() for character in part)
+        or PureWindowsPath(part).is_reserved() or part.lower() in (".git", ".hg", ".svn")
+        for part in parts
+    ):
+        raise ValueError("Use a project-relative file path.")
+    return root.joinpath(*parts)
+
+
+def project_index(root):
+    """Collect a bounded list of small project filenames without reading them."""
+    for parent in (*reversed(root.parents), root):
+        inspect_path(parent, directory=True)
+    matches = []
+    directories = [root]
+    scanned = 0
+    while directories:
+        folder = directories.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    scanned += 1
+                    if scanned > 5000 or len(matches) >= INDEX_LIMIT:
+                        return sorted(matches)
+                    if entry.name.startswith(".") or entry.name.lower() in SKIP_DIRECTORIES:
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        directories.append(Path(entry.path))
+                    elif stat.S_ISREG(info.st_mode) and info.st_size <= FILE_LIMIT:
+                        path = Path(entry.path)
+                        name = path.relative_to(root).as_posix()
+                        if path.suffix.lower() not in SKIP_SUFFIXES and len(name) <= 512:
+                            matches.append(name)
+        except OSError:
+            if folder == root:
+                raise
+    return sorted(matches)
+
+
 def read_project(root, paths):
-    if not 1 <= len(paths) <= COUNT_LIMIT:
-        raise ValueError("Choose between 1 and {} files.".format(COUNT_LIMIT))
+    if len(paths) > COUNT_LIMIT:
+        raise ValueError("Choose up to {} files.".format(COUNT_LIMIT))
     snapshots = {}
     total = 0
     for path in paths:
@@ -74,26 +131,45 @@ def read_project(root, paths):
     return snapshots
 
 
-def parse_proposal(output, snapshots):
+def parse_proposal(output, snapshots, root=None, index=()):
     try:
         result = json.loads(output)
         summary, entries = result["summary"], result["edits"]
-        if not isinstance(summary, str) or not isinstance(entries, list):
+        if not isinstance(summary, str) or not isinstance(entries, list) or len(entries) > COUNT_LIMIT:
             raise ValueError()
         changes = {}
         seen = set()
+        destinations = {}
         for edit in entries:
             name, content = edit["path"], edit["content"]
-            if name not in snapshots or name in seen or not isinstance(content, str) or "\x00" in content:
+            if not isinstance(name, str) or not isinstance(content, str) or "\x00" in content:
                 raise ValueError()
-            seen.add(name)
+            key = os.path.normcase(name)
+            if key in seen:
+                raise ValueError()
+            seen.add(key)
             raw = content.encode("utf-8")
             if len(raw) > FILE_LIMIT:
                 raise ValueError()
-            if content != snapshots[name].text:
+            if name in snapshots:
+                if content != snapshots[name].text:
+                    changes[name] = content
+            elif root is not None and edit.get("create") is True:
+                path = relative_file(root, name)
+                checked_path(root, path, new=True)
+                destinations[name] = Snapshot(path, None, "")
                 changes[name] = content
-        return summary, changes
-    except (ValueError, TypeError, KeyError):
+            else:
+                raise ValueError()
+        requested = result.get("read", [])
+        command = result.get("command")
+        if (not isinstance(requested, list) or len(requested) > COUNT_LIMIT
+                or any(not isinstance(name, str) or name not in index for name in requested)):
+            raise ValueError()
+        if root is None:
+            return summary, changes
+        return summary, changes, destinations, list(dict.fromkeys(requested)), command
+    except (ValueError, TypeError, KeyError, OSError):
         raise ValueError("The model returned an invalid proposal. Try asking for a smaller edit.") from None
 
 
@@ -106,16 +182,32 @@ def diff_text(name, before, after):
 
 
 def apply_edit(root, snapshot, content):
+    write_file(root, snapshot, encode_text(snapshot, content))
+
+
+def encode_text(snapshot, content):
+    encoding = "utf-8-sig" if snapshot.raw and snapshot.raw.startswith(codecs.BOM_UTF8) else "utf-8"
+    return content.encode(encoding)
+
+
+def write_file(root, snapshot, raw):
     path = snapshot.path
-    checked_path(root, path)
-    encoding = "utf-8-sig" if snapshot.raw.startswith(codecs.BOM_UTF8) else "utf-8"
+    new = snapshot.raw is None
+    checked_path(root, path, new=new)
     fd, temporary = tempfile.mkstemp(prefix=".project-file-assistant-", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as output:
-            output.write(content.encode(encoding))
+            output.write(raw)
             output.flush()
             os.fsync(output.fileno())
-        checked_path(root, path)
+        checked_path(root, path, new=new)
+        if new:
+            if os.name == "nt":
+                # Windows rename fails when the destination already exists.
+                os.rename(temporary, path)
+            else:
+                os.link(temporary, path)
+            return
         with path.open("rb") as current:
             if current.read(len(snapshot.raw) + 1) != snapshot.raw:
                 raise ValueError("This file changed since the proposal. Request a new edit before saving.")
@@ -132,3 +224,16 @@ def apply_edit(root, snapshot, content):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def undo_edit(root, original, saved_content):
+    path = original.path
+    saved = encode_text(original, saved_content)
+    if original.raw is None:
+        checked_path(root, path)
+        with path.open("rb") as current:
+            if current.read(len(saved) + 1) != saved:
+                raise ValueError("This file was edited after creation. Its contents were kept.")
+        path.unlink()
+    else:
+        write_file(root, Snapshot(path, saved, saved_content), original.raw)

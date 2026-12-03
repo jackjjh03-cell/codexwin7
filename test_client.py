@@ -1,5 +1,6 @@
 import io
 import json
+import sys
 import tempfile
 import time
 import unittest
@@ -10,8 +11,10 @@ from urllib.parse import parse_qs, urlsplit
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+import commands
 import project
 import service
+from conversations import Conversations
 
 
 class LocalEdits(unittest.TestCase):
@@ -54,6 +57,69 @@ class LocalEdits(unittest.TestCase):
             self.skipTest("Symlinks are unavailable")
         with self.assertRaisesRegex(ValueError, "Links and junctions"):
             project.read_project(self.root, [link])
+
+    def test_filename_only_discovery_and_reviewed_creation(self):
+        (self.root / ".env").write_text("private")
+        index = project.project_index(self.root)
+        self.assertEqual(index, ["draft.txt"])
+        payload = {"summary": "Need the draft", "edits": [], "read": ["draft.txt"]}
+        _, edits, destinations, requested, _ = project.parse_proposal(
+            json.dumps(payload), {}, root=self.root, index=index,
+        )
+        self.assertEqual((edits, destinations, requested), ({}, {}, ["draft.txt"]))
+        payload = {"summary": "Add a note", "edits": [
+            {"path": "new.txt", "content": "hello", "create": True},
+        ]}
+        _, edits, destinations, _, _ = project.parse_proposal(json.dumps(payload), {}, root=self.root)
+        snapshot = destinations["new.txt"]
+        self.assertFalse(snapshot.path.exists())
+        project.apply_edit(self.root, snapshot, edits["new.txt"])
+        self.assertEqual(snapshot.path.read_bytes(), b"hello")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            project.apply_edit(self.root, snapshot, "overwrite")
+        project.undo_edit(self.root, snapshot, "hello")
+        self.assertFalse(snapshot.path.exists())
+
+    def test_rejects_unsafe_destinations(self):
+        for name in ("../outside.txt", "x/../../outside", ".git/config", "C:/test.txt", "NUL.txt", "file.txt."):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "invalid proposal"):
+                payload = {"summary": "Create", "edits": [{"path": name, "content": "", "create": True}]}
+                project.parse_proposal(json.dumps(payload), {}, root=self.root)
+
+    def test_undo_restores_bytes_and_refuses_external_changes(self):
+        project.apply_edit(self.root, self.snapshot, "saved")
+        project.undo_edit(self.root, self.snapshot, "saved")
+        self.assertEqual(self.file.read_bytes(), self.snapshot.raw)
+        project.apply_edit(self.root, self.snapshot, "saved")
+        self.file.write_bytes(b"external edit")
+        with self.assertRaisesRegex(ValueError, "changed since"):
+            project.undo_edit(self.root, self.snapshot, "saved")
+        self.assertEqual(self.file.read_bytes(), b"external edit")
+
+
+class Workflows(unittest.TestCase):
+    def test_conversations_persist_and_are_scoped_to_account_and_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            store = Conversations(folder)
+            thread = store.create("a", folder, "First task")
+            store.append(thread, ("You", "Draft it"), ("Assistant", "Prepared"))
+            store = Conversations(folder)
+            self.assertEqual(store.list("a", folder), [(thread, "First task")])
+            self.assertEqual(store.list("b", folder), [])
+            self.assertEqual(store.list("a", folder / "another"), [])
+            self.assertEqual(store.context(thread)[-1], {"speaker": "Assistant", "text": "Prepared"})
+            store.delete(thread)
+            self.assertEqual(store.read(thread), [])
+
+    def test_command_runs_in_project_directory_with_captured_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            path = folder / "check.txt"
+            path.write_text("command ran in project")
+            result = commands.run([sys.executable, "-c", "print(open('check.txt').read())"], folder)
+            self.assertIn("Exit code 0", result)
+            self.assertIn("command ran in project", result)
 
 
 class SignIn(unittest.TestCase):
@@ -113,11 +179,16 @@ class ModelRequest(unittest.TestCase):
             b'data: {"type":"response.completed"}\n\n'
         )
         with patch.object(service, "request", return_value=response) as request:
-            self.assertEqual(service.propose(self.session, "test-model", "edit", {"a": "text"}), "first second")
+            self.assertEqual(service.propose(self.session, "test-model", "edit", {},
+                                             index=["a", "b"]), "first second")
         args = request.call_args.kwargs
         self.assertEqual(args["bearer"], "test")
         self.assertTrue(args["body"]["stream"])
         self.assertFalse(args["body"]["store"])
+        payload = json.loads(args["body"]["input"][0]["content"])
+        self.assertEqual(payload["files"], {})
+        self.assertEqual(payload["project_index"], ["a", "b"])
+        self.assertEqual(payload["command_output"], "")
 
     def test_rejects_interrupted_response(self):
         with patch.object(service, "request", return_value=io.BytesIO(b"")):
