@@ -128,6 +128,53 @@ class Workflows(unittest.TestCase):
             self.assertIn("command ran in project", result)
 
 
+class FileOrganization(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        self.source = self.folder / "photo.jpg"
+        self.contents = b"\xff\xd8photo"
+        self.source.write_bytes(self.contents)
+
+    def plan(self, target="Images/2026/photo.jpg", source="photo.jpg"):
+        return project.parse_moves(json.dumps({
+            "summary": "Group images", "moves": [{"from": source, "to": target}],
+        }), self.folder, project.project_index(self.folder, organizing=True))[1]
+
+    def test_binary_file_can_be_organized_and_restored(self):
+        self.assertNotIn("photo.jpg", project.project_index(self.folder))
+        (self.folder / "credential.pem").write_bytes(b"omitted")
+        self.assertEqual(project.project_index(self.folder, organizing=True), ["photo.jpg"])
+        move = self.plan()["photo.jpg"]
+        self.assertFalse(move.target.parent.exists())
+        receipt = project.apply_move(self.folder, move)
+        self.assertEqual(move.target.read_bytes(), self.contents)
+        self.assertFalse(self.source.exists())
+        project.undo_move(self.folder, receipt)
+        self.assertEqual(self.source.read_bytes(), self.contents)
+        self.assertFalse((self.folder / "Images").exists())
+
+    def test_invalid_paths_and_existing_destination_are_rejected(self):
+        (self.folder / "existing.jpg").write_bytes(b"existing")
+        for source, target in (("missing.jpg", "x.jpg"), ("photo.jpg", "../x.jpg"),
+                               ("photo.jpg", ".git/x.jpg"), ("photo.jpg", "existing.jpg")):
+            with self.subTest(source=source, target=target), self.assertRaises(ValueError):
+                self.plan(target, source)
+
+    def test_move_preserves_both_files_when_destination_changes_after_preview(self):
+        move = self.plan("other.jpg")["photo.jpg"]
+        move.target.write_bytes(b"existing")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            project.apply_move(self.folder, move)
+        self.assertEqual(self.source.read_bytes(), self.contents)
+        self.assertEqual(move.target.read_bytes(), b"existing")
+        move.target.unlink()
+        self.source.write_bytes(b"updated")
+        with self.assertRaisesRegex(ValueError, "changed after review"):
+            project.apply_move(self.folder, move)
+
+
 class ChatHistoryImport(unittest.TestCase):
     @staticmethod
     def record():
@@ -336,6 +383,16 @@ class ModelRequest(unittest.TestCase):
         self.assertEqual(payload["task"], "Edit and verify")
         self.assertEqual(payload["completed_actions"], actions)
         self.assertEqual(payload["command_output"], "")
+
+    def test_organization_request_sends_names_and_omits_file_and_command_contents(self):
+        response = io.BytesIO(b'data: {"type":"response.completed"}\n\n')
+        with patch.object(service, "request", return_value=response) as request:
+            service.propose(self.session, "test-model", "Group documents", {"a.txt": "private"},
+                            command_output="private", move_index=["a.txt", "photo.jpg"], task_progress=[])
+        body = request.call_args.kwargs["body"]
+        payload = json.loads(body["input"][0]["content"])
+        self.assertEqual(payload, {"task": "Group documents", "filenames": ["a.txt", "photo.jpg"],
+                                   "completed_actions": []})
 
 
 if __name__ == "__main__":

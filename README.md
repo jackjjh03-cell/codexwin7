@@ -4,7 +4,7 @@ Project File Assistant is an independent desktop client for working in a local p
 
 ## Start
 
-1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.6.0.zip).
+1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.7.0.zip).
 2. On Windows 7 SP1, install [Python 3.8.10](https://www.python.org/downloads/release/python-3810/). Choose the installer that matches Windows, 32-bit or 64-bit. Keep Python Launcher and Tcl/Tk enabled.
 3. Double-click `Start.cmd`. On first launch it sets up a private environment using the libraries included in the release ZIP. A Git checkout downloads those libraries through pip.
 4. Click **Continue with ChatGPT** and finish the sign-in prompt in your browser. The app uses your eligible ChatGPT plan or credits.
@@ -23,6 +23,14 @@ Project File Assistant is an independent desktop client for working in a local p
 3. A successful command shares its exit status with the next step. If a command fails, inspect its output and select **Continue task**. Use **Context** to include the output only if you want to share it.
 
 Select **Stop task** to stop follow-ups. A command you already approved can finish. A task runs in the current conversation. File edits and commands run on your computer, with ChatGPT providing the model online.
+
+## Organize files
+
+1. Open the folder you want to organize and choose **Tools → Organize files**.
+2. Give it an instruction such as “Put PDFs in Documents and photos in Pictures.” The app sends relative filenames to ChatGPT and moves the files locally. File contents stay on your PC.
+3. Open **Review** to check each source and destination. Move or skip individual files, or use **Review all moves** for a batch. The app creates subfolders as needed and refuses to overwrite existing files.
+
+Use **Undo last move** in the same chat to restore the last approved move or batch. A file that changed after its preview or moved after its last approval needs a fresh review.
 
 ## Chat history
 

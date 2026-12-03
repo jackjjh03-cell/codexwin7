@@ -23,6 +23,7 @@ from settings import Settings
 class ProjectTask:
     objective: str
     model: str
+    organizing: bool = False
     steps: int = 0
     actions: list = field(default_factory=list)
     started: bool = False
@@ -39,10 +40,12 @@ class App:
         self.files = []
         self.snapshots = {}
         self.edits = {}
+        self.moves = {}
         self.suggested = []
         self.suggested_command = None
         self.command_output = ""
         self.last_save = None
+        self.last_moves = {}
         self.threads = {}
         self.selected_thread = None
         self.recent_folders = []
@@ -62,6 +65,8 @@ class App:
         self.changing_account = False
         self.task_run = None
         self.task_mode = tk.BooleanVar(value=False)
+        self.organize_mode = False
+        self.organization_thread = None
         self.previous_index_option = False
 
         self.pending_prompt = ""
@@ -182,6 +187,7 @@ class App:
         self.tools_menu = self.popup_menu(self.tools_button)
         self.tools_menu.add_command(label="Project changes (Git)", command=self.show_git)
         self.tools_menu.add_command(label="Last command output", command=lambda: self.tabs.select(self.terminal_tab))
+        self.tools_menu.add_command(label="Organize files...", command=self.begin_organizing)
         self.model = ttk.Combobox(header, state="readonly", width=18)
         self.model.set("Choose a model")
         self.model.pack(side="right")
@@ -238,6 +244,7 @@ class App:
         actions.pack(fill="x", pady=(0, 5))
         self.skip_edit = ttk.Button(actions, text="Skip edit", command=self.skip_selected_edit)
         self.skip_edit.pack(side="left", padx=(0, 6))
+        self.review_moves_button = ttk.Button(actions, text="Review all moves...", command=self.review_all_moves)
         self.add_suggested = ttk.Button(actions, text="Review requested files", command=self.accept_suggested)
         self.add_suggested.pack(side="left", padx=(0, 6))
         self.run_command = ttk.Button(actions, text="Review command", command=self.approve_command)
@@ -385,7 +392,7 @@ class App:
         ready = signed_in and self.project_folder is not None and not self.busy
         combinations = [
             (self.account, not self.busy), (self.model, signed_in and not self.busy),
-            (self.edit_picker, bool(self.edits) and not self.busy),
+            (self.edit_picker, bool(self.edits or self.moves) and not self.busy),
             (self.recent_picker, signed_in and not self.busy and bool(self.recent_folders)),
         ]
         for widget, enabled in combinations:
@@ -395,13 +402,13 @@ class App:
             (self.cancel, self.signing_in),
             (self.folder_button, not self.busy),
             (self.tools_button, self.project_folder is not None and not self.busy),
-            (self.file_button, self.project_folder is not None and not self.busy),
+            (self.file_button, self.project_folder is not None and not self.busy and not self.organize_mode),
             (self.context_button, ready),
             (self.submit, ready and self.task_run is None),
             (self.task_checkbox, ready and self.task_run is None),
-            (self.apply, bool(self.edits) and signed_in and not self.busy),
-            (self.skip_edit, bool(self.edits) and signed_in and not self.busy),
-            (self.undo, ready and self.last_save is not None),
+            (self.apply, bool(self.edits or self.moves) and signed_in and not self.busy),
+            (self.skip_edit, bool(self.edits or self.moves) and signed_in and not self.busy),
+            (self.undo, ready and bool(self.last_save or self.last_moves)),
             (self.new_thread_button, ready),
             (self.chats_button, ready),
             (self.thread_search, ready),
@@ -420,15 +427,21 @@ class App:
         for entry in (2, 3):
             self.chats_menu.entryconfigure(entry, state="normal" if selected else "disabled")
         self.tools_menu.entryconfigure(1, state="normal" if self.command_output else "disabled")
-        self.context_menu.entryconfigure(1, state="normal" if self.command_output else "disabled")
-        self.context_menu.entryconfigure(2, state="normal" if self.imported_thread else "disabled")
+        self.tools_menu.entryconfigure(2, state="normal" if ready and not self.task_run else "disabled")
+        self.context_menu.entryconfigure(1, state="normal" if self.command_output and not self.organize_mode else "disabled")
+        self.context_menu.entryconfigure(2, state="normal" if self.imported_thread and not self.organize_mode else "disabled")
         self.context_menu.entryconfigure(4, state="normal" if self.files else "disabled")
         self.context_menu.entryconfigure(5, state="normal" if self.files else "disabled")
         self.skip_action_menu.entryconfigure(0, state="normal" if self.suggested else "disabled")
         self.skip_action_menu.entryconfigure(1, state="normal" if self.suggested_command is not None else "disabled")
-        pending = len(self.edits) + bool(self.suggested) + bool(self.suggested_command)
+        pending = len(self.edits) + len(self.moves) + bool(self.suggested) + bool(self.suggested_command)
         self.review_button.configure(text="Review ({})".format(pending) if pending else "Review")
-        self.review_button.state(["!disabled"] if pending or self.last_save else ["disabled"])
+        self.review_button.state(["!disabled"] if pending or self.last_save or self.last_moves else ["disabled"])
+        self.undo.configure(text="Undo last move" if self.last_moves else "Undo last save")
+        if len(self.moves) > 1 and ready:
+            self.review_moves_button.pack(side="left", padx=(0, 6))
+        else:
+            self.review_moves_button.pack_forget()
         if self.has_earlier:
             if not self.older_button.winfo_manager():
                 self.older_button.pack(anchor="center", pady=(0, 5), before=self.welcome.master)
@@ -444,8 +457,10 @@ class App:
             self.share_index.set(True)
             self.status.set("Project tasks use filenames to find files and pause for your approval.")
         else:
+            self.organize_mode = False
             self.share_index.set(self.previous_index_option)
             self.status.set("Ready.")
+        self.update_controls()
 
     def update_task_controls(self):
         if self.task_run:
@@ -481,6 +496,8 @@ class App:
 
     def refresh_context(self, *args):
         labels = []
+        if self.organize_mode:
+            labels.append("Organize files")
         if self.files:
             names = ", ".join(path.name for path in self.files[:3])
             if len(self.files) > 3:
@@ -603,6 +620,7 @@ class App:
     def reset_review(self):
         self.snapshots = {}
         self.edits = {}
+        self.moves = {}
         self.suggested = []
         self.suggested_command = None
         self.summary.set("Proposed edits will appear here")
@@ -645,11 +663,16 @@ class App:
 
     def switch_thread(self):
         self.task_run = None
+        if self.organize_mode and self.selected_thread != self.organization_thread:
+            self.organize_mode = False
+            self.task_mode.set(False)
+            self.share_index.set(self.previous_index_option)
         self.pending_prompt = ""
         self.reset_review()
         self.prompt.delete("1.0", "end")
         self.command_output = ""
         self.last_save = None
+        self.last_moves = {}
         self.share_output.set(False)
         self.share_import.set(False)
         self.imported_thread = self.conversations.is_imported(self.selected_thread)
@@ -725,6 +748,10 @@ class App:
         self.update_controls()
 
     def new_thread(self):
+        if self.organize_mode:
+            self.organize_mode = False
+            self.task_mode.set(False)
+            self.share_index.set(self.previous_index_option)
         self.selected_thread = None
         self.thread_query.set("")
         self.switch_thread()
@@ -847,6 +874,7 @@ class App:
             if self.session:
                 self.conversations.remember_project(self.session.account.client_id, folder)
             self.project_folder = folder
+            self.organize_mode = False
             self.set_text(self.git_output, "")
             self.clear_files()
             self.task_mode.set(False)
@@ -862,6 +890,18 @@ class App:
     def clear_files(self):
         self.files = []
         self.update_controls()
+
+    def begin_organizing(self):
+        self.new_thread()
+        self.organize_mode = True
+        self.organization_thread = None
+        self.task_mode.set(True)
+        self.previous_index_option = self.share_index.get()
+        self.share_index.set(True)
+        self.clear_files()
+        self.show_thread()
+        self.status.set("Describe how to organize the folder. The planner gets filenames only.")
+        self.prompt.focus_set()
 
     def show_attached_files(self):
         names = [path.relative_to(self.project_folder).as_posix() for path in self.files]
@@ -916,19 +956,24 @@ class App:
         if len(objective) > 12_000:
             self.status.set("Shorten your request to 12,000 characters.")
             return
+        if self.organize_mode and not self.share_index.get():
+            self.status.set("Enable Share project filenames under Context to plan moves.")
+            return
         model = self.model_ids[self.model.get()]
         try:
             if not self.active_thread():
                 thread = self.conversations.create(
                     self.session.account.client_id, self.project_folder, objective.splitlines()[0][:80],
                 )
+                if self.organize_mode:
+                    self.organization_thread = thread
                 self.load_threads(thread)
                 self.prompt.insert("1.0", objective)
         except sqlite3.Error as error:
             self.status.set(str(error))
             return
         if self.task_mode.get():
-            self.task_run = ProjectTask(objective, model)
+            self.task_run = ProjectTask(objective, model, organizing=self.organize_mode)
         self.request_step(objective, model, new_message=True)
 
     def request_step(self, objective, model, *, new_message=False):
@@ -939,6 +984,11 @@ class App:
         discover = self.share_index.get()
         command_output = self.command_output if self.share_output.get() else ""
         task = self.task_run
+        if task and task.organizing and not discover:
+            task.paused = True
+            self.status.set("Enable Share project filenames under Context to continue organizing.")
+            self.update_controls()
+            return
         try:
             history = self.conversations.context(thread, include_imported=self.share_import.get())
         except sqlite3.Error as error:
@@ -955,6 +1005,13 @@ class App:
             options["task_progress"] = task.actions[-32:]
 
         def ask():
+            if task and task.organizing:
+                names = project.project_index(folder, organizing=True)
+                if not names:
+                    return {}, "No eligible files were found in the selected folder.", {}, [], None, {}
+                reply = service.propose(session, model, objective, {}, move_index=names, **options)
+                summary, moves = project.parse_moves(reply, folder, names)
+                return {}, summary, {}, [], None, moves
             snapshots = project.read_project(folder, paths)
             file_texts = {name: snapshot.text for name, snapshot in snapshots.items()}
             index = [name for name in project.project_index(folder) if name not in snapshots] if discover else []
@@ -965,7 +1022,7 @@ class App:
             if command is not None:
                 command = commands.validate(command)
             snapshots.update(destinations)
-            return snapshots, summary, edits, suggested, command
+            return snapshots, summary, edits, suggested, command, {}
 
         def show(response):
             self.pending_prompt = ""
@@ -973,7 +1030,7 @@ class App:
                 self.show_thread()
                 self.status.set("Project task stopped.")
                 return
-            snapshots, summary, edits, suggested, command = response
+            snapshots, summary, edits, suggested, command, moves = response
             messages = [("You", objective)] if new_message else []
             try:
                 self.conversations.append(thread, *messages, ("Assistant", summary))
@@ -984,6 +1041,7 @@ class App:
                 self.show_thread()
                 raise
             self.snapshots, self.edits, self.suggested, self.suggested_command = snapshots, edits, suggested, command
+            self.moves = moves
             if task:
                 task.requesting = False
                 task.started = True
@@ -994,7 +1052,7 @@ class App:
             self.share_import.set(False)
             self.show_thread()
             self.refresh_review()
-            actionable = self.edits or self.suggested or self.suggested_command
+            actionable = self.edits or self.moves or self.suggested or self.suggested_command
             if task and not actionable:
                 self.task_run = None
             if actionable:
@@ -1015,7 +1073,7 @@ class App:
             return
         if action:
             task.actions.append(action)
-        if self.edits or self.suggested or self.suggested_command or task.paused or self.busy:
+        if self.edits or self.moves or self.suggested or self.suggested_command or task.paused or self.busy:
             return
         self.request_step(task.objective, task.model, new_message=not task.started)
 
@@ -1032,7 +1090,7 @@ class App:
         self.pending_prompt = ""
         self.show_thread()
         if self.busy:
-            state = "The pending response will be ignored." if requesting else "The approved command can finish running."
+            state = "The pending response will be ignored." if requesting else "The approved local action can finish."
             self.status.set("Project task stopped. " + state)
         else:
             self.status.set("Project task stopped.")
@@ -1124,8 +1182,9 @@ class App:
         self.continue_task("User declined to run " + name)
 
     def refresh_review(self):
-        self.edit_picker["values"] = tuple(self.edits)
-        if self.edits:
+        items = tuple(self.edits) + tuple(self.moves)
+        self.edit_picker["values"] = items
+        if items:
             self.edit_picker.current(0)
         else:
             self.edit_picker.set("")
@@ -1133,9 +1192,14 @@ class App:
 
     def show_diff(self, event=None):
         name = self.edit_picker.get()
+        moving = name in self.moves
+        self.apply.configure(text="Move file" if moving else "Apply edit")
+        self.skip_edit.configure(text="Skip move" if moving else "Skip edit")
         self.diff.configure(state="normal")
         self.diff.delete("1.0", "end")
-        if name in self.edits:
+        if moving:
+            self.diff.insert("1.0", self.describe_move(self.moves[name]))
+        elif name in self.edits:
             difference = project.diff_text(name, self.snapshots[name].text, self.edits[name])
             if self.snapshots[name].raw is None:
                 self.diff.insert("end", "Create {}\n\n".format(name))
@@ -1146,6 +1210,10 @@ class App:
 
     def apply_selected(self):
         name = self.edit_picker.get()
+        if name in self.moves:
+            if messagebox.askyesno("Move file", self.describe_move(self.moves[name]), parent=self.window):
+                self.apply_file_moves({name: self.moves[name]})
+            return
         if not messagebox.askyesno(
             "Save file edit", "Apply the reviewed edit to {}?".format(name), parent=self.window
         ):
@@ -1156,6 +1224,7 @@ class App:
             self.status.set(str(error))
             return
         self.last_save = (name, self.snapshots[name], self.edits.pop(name))
+        self.last_moves = {}
         self.refresh_review()
         self.tabs.select(self.review)
         self.status.set("Saved " + name)
@@ -1169,6 +1238,13 @@ class App:
 
     def skip_selected_edit(self):
         name = self.edit_picker.get()
+        if name in self.moves:
+            self.moves.pop(name)
+            self.refresh_review()
+            self.status.set("Skipped move for " + name)
+            self.update_controls()
+            self.continue_task("Skipped move for " + name)
+            return
         self.edits.pop(name)
         self.refresh_review()
         self.status.set("Skipped the proposed edit to " + name)
@@ -1176,6 +1252,9 @@ class App:
         self.continue_task("Skipped the proposed edit to " + name)
 
     def undo_save(self):
+        if self.last_moves:
+            self.undo_file_moves()
+            return
         name, original, content = self.last_save
         if not messagebox.askyesno("Undo last save", "Undo the last save to {}?".format(name), parent=self.window):
             return
@@ -1194,6 +1273,110 @@ class App:
             self.show_thread()
         except sqlite3.Error:
             self.status.set("Undid the save to " + name + ". Could not update conversation history.")
+
+    def describe_move(self, move):
+        root = self.project_folder
+        return "From  {}\nTo    {}".format(
+            move.source.relative_to(root).as_posix(), move.target.relative_to(root).as_posix(),
+        )
+
+    def review_all_moves(self):
+        dialog = tk.Toplevel(self.window)
+        dialog.title("Review file moves")
+        dialog.transient(self.window)
+        dialog.geometry("660x450")
+        dialog.minsize(420, 280)
+        panel = ttk.Frame(dialog, padding=12)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Review the source and destination of each move.").pack(anchor="w")
+        preview = self.text_view(panel, height=10)
+        preview.pack(fill="both", expand=True, pady=8)
+        moves = dict(self.moves)
+        root, thread = self.project_folder, self.active_thread()
+        self.set_text(preview, "\n\n".join(self.describe_move(move) for move in moves.values()))
+
+        def approve():
+            dialog.destroy()
+            if self.project_folder == root and self.active_thread() == thread and self.moves == moves and not self.busy:
+                self.apply_file_moves(moves)
+            else:
+                self.status.set("The move plan changed. Open Review to see the current plan.")
+
+        ttk.Button(panel, text="Move {} files".format(len(moves)), command=approve,
+                   style="Accent.TButton").pack(side="right")
+        ttk.Button(panel, text="Cancel", command=dialog.destroy).pack(side="right", padx=6)
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        dialog.grab_set()
+
+    def apply_file_moves(self, moves):
+        root = self.project_folder
+
+        def run():
+            return self.run_moves(moves, lambda move: project.apply_move(root, move))
+
+        def complete(result):
+            completed, failures = result
+            if completed:
+                self.last_moves = completed
+                self.last_save = None
+                for name in completed:
+                    self.moves.pop(name)
+                self.refresh_review()
+            changed = self.report_moves("Moved", completed, failures)
+            if completed:
+                self.continue_task(changed)
+
+        self.work("Moving approved files on this PC…", run, complete)
+
+    def undo_file_moves(self):
+        if not messagebox.askyesno(
+            "Undo file moves", "Restore {} file(s) to their original locations?".format(len(self.last_moves)),
+            parent=self.window,
+        ):
+            return
+        root = self.project_folder
+        receipts = dict(reversed(tuple(self.last_moves.items())))
+
+        def run():
+            return self.run_moves(receipts, lambda receipt: project.undo_move(root, receipt))
+
+        def complete(result):
+            restored, failures = result
+            for name in restored:
+                self.last_moves.pop(name)
+            changed = self.report_moves("Restored", restored, failures)
+            if restored and self.task_run:
+                self.task_run.actions.append(changed)
+
+        self.work("Restoring files on this PC…", run, complete)
+
+    @staticmethod
+    def run_moves(items, operation):
+        completed, failures = {}, []
+        for name, item in items.items():
+            try:
+                completed[name] = operation(item)
+            except (OSError, ValueError) as error:
+                failures.append("{} • {}".format(name, error))
+        return completed, failures
+
+    def report_moves(self, verb, completed, failures):
+        message = "{} {} file(s).".format(verb, len(completed))
+        if completed:
+            names = ", ".join(list(completed)[:5])
+            message += " " + names + (" and {} more.".format(len(completed) - 5) if len(completed) > 5 else ".")
+            try:
+                self.conversations.append(self.active_thread(), ("Local action", message))
+                self.show_thread()
+            except sqlite3.Error:
+                message += " Conversation history could not be saved."
+        if failures:
+            self.status.set("{} {} failed. {}".format(message, len(failures), failures[0]))
+            messagebox.showwarning("Some moves could not finish", "\n".join(failures[:8]), parent=self.window)
+        else:
+            self.status.set(message)
+        self.update_controls()
+        return message
 
 
 def main():

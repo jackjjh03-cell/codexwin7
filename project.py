@@ -1,4 +1,4 @@
-"""Read selected UTF-8 text files and apply individually reviewed replacements."""
+"""Read project filenames and apply reviewed text edits or file moves."""
 
 import codecs
 import ctypes
@@ -18,6 +18,7 @@ COUNT_LIMIT = 16
 INDEX_LIMIT = 350
 SKIP_DIRECTORIES = {"node_modules", "vendor", "__pycache__", "dist", "build", "target", "venv"}
 SKIP_SUFFIXES = {".exe", ".dll", ".bin", ".zip", ".pdf", ".png", ".jpg", ".gif", ".ico", ".pem", ".key", ".pfx"}
+PRIVATE_SUFFIXES = {".pem", ".key", ".pfx", ".p12", ".kdbx"}
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,19 @@ class Snapshot:
     path: Path
     raw: Optional[bytes]
     text: str
+
+
+@dataclass(frozen=True)
+class FileMove:
+    source: Path
+    target: Path
+    signature: tuple
+
+
+@dataclass(frozen=True)
+class MoveReceipt:
+    reverse: FileMove
+    created_folders: tuple
 
 
 def inspect_path(path, *, directory=False):
@@ -37,6 +51,7 @@ def inspect_path(path, *, directory=False):
         raise ValueError("Choose an ordinary {}. Links and junctions are excluded.".format(
             "folder" if directory else "file"
         ))
+    return attrs
 
 
 def checked_path(root, path, *, new=False):
@@ -74,11 +89,12 @@ def relative_file(root, name):
     return root.joinpath(*parts)
 
 
-def project_index(root):
-    """Collect a bounded list of small project filenames without reading them."""
+def project_index(root, *, organizing=False):
+    """Collect project filenames without reading their contents."""
     for parent in (*reversed(root.parents), root):
         inspect_path(parent, directory=True)
     matches = []
+    excluded = PRIVATE_SUFFIXES if organizing else SKIP_SUFFIXES
     directories = [root]
     scanned = 0
     while directories:
@@ -96,15 +112,132 @@ def project_index(root):
                         continue
                     if stat.S_ISDIR(info.st_mode):
                         directories.append(Path(entry.path))
-                    elif stat.S_ISREG(info.st_mode) and info.st_size <= FILE_LIMIT:
+                    elif stat.S_ISREG(info.st_mode):
                         path = Path(entry.path)
                         name = path.relative_to(root).as_posix()
-                        if path.suffix.lower() not in SKIP_SUFFIXES and len(name) <= 512:
+                        if ((organizing or info.st_size <= FILE_LIMIT)
+                                and path.suffix.lower() not in excluded and len(name) <= 512):
                             matches.append(name)
         except OSError:
             if folder == root:
                 raise
     return sorted(matches)
+
+
+def move_signature(path):
+    info = inspect_path(path)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def destination_folders(root, target, *, created=None):
+    for parent in (*reversed(root.parents), root):
+        inspect_path(parent, directory=True)
+    folder = root
+    for part in target.relative_to(root).parts[:-1]:
+        folder /= part
+        try:
+            inspect_path(folder, directory=True)
+        except FileNotFoundError:
+            if created is None:
+                return
+            try:
+                folder.mkdir()
+            except FileExistsError:
+                pass
+                inspect_path(folder, directory=True)
+            else:
+                info = inspect_path(folder, directory=True)
+                created.append((folder, info.st_dev, info.st_ino))
+
+
+def check_move_target(root, target):
+    destination_folders(root, target)
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("The destination already exists.")
+
+
+def parse_moves(output, root, names):
+    try:
+        result = json.loads(output)
+        summary, proposals = result["summary"], result.get("moves", [])
+        if not isinstance(summary, str) or not isinstance(proposals, list) or len(proposals) > INDEX_LIMIT:
+            raise ValueError()
+        known = set(names)
+        targets = set()
+        moves = {}
+        for entry in proposals:
+            old, new = entry["from"], entry["to"]
+            source, target = relative_file(root, old), relative_file(root, new)
+            if (old not in known or source == target or old in moves or target in targets
+                    or any(part.startswith(".") for part in target.relative_to(root).parts)):
+                raise ValueError()
+            checked_path(root, source)
+            check_move_target(root, target)
+            moves[old] = FileMove(source, target, move_signature(source))
+            targets.add(target)
+        if any(parent in targets for target in targets for parent in target.parents):
+            raise ValueError()
+        return summary, moves
+    except (ValueError, TypeError, KeyError, OSError, AttributeError):
+        raise ValueError("The move plan contains a conflicting or unavailable path. Ask for a smaller plan.") from None
+
+
+def remove_empty_folders(folders):
+    for folder, device, inode in reversed(folders):
+        try:
+            for parent in reversed(folder.parents):
+                inspect_path(parent, directory=True)
+            info = inspect_path(folder, directory=True)
+            if (info.st_dev, info.st_ino) == (device, inode):
+                folder.rmdir()
+        except (OSError, ValueError):
+            pass
+
+
+def apply_move(root, move):
+    checked_path(root, move.source)
+    if move_signature(move.source) != move.signature:
+        raise ValueError("The source changed after review.")
+    target = relative_file(root, move.target.relative_to(root).as_posix())
+    check_move_target(root, target)
+    created = []
+    try:
+        destination_folders(root, target, created=created)
+        checked_path(root, target, new=True)
+        if move_signature(move.source) != move.signature:
+            raise ValueError("The source changed after review.")
+        if os.name == "nt":
+            # Windows rename is atomic and refuses an existing destination.
+            move.source.rename(target)
+        else:
+            # POSIX rename can overwrite. Linking preserves the source if
+            # destination creation fails.
+            os.link(move.source, target, follow_symlinks=False)
+            try:
+                move.source.unlink()
+            except OSError as error:
+                raise OSError("The destination was created as a hard link and the source remains.") from error
+    except (OSError, ValueError):
+        remove_empty_folders(created)
+        raise
+    signature = move.signature
+    try:
+        moved = move_signature(target)
+        if moved[:4] == signature[:4]:
+            signature = moved
+    except (OSError, ValueError):
+        # Preserve the completed move even if an external change prevents undo.
+        pass
+    reverse = FileMove(target, move.source, signature)
+    return MoveReceipt(reverse, tuple(created))
+
+
+def undo_move(root, receipt):
+    apply_move(root, receipt.reverse)
+    remove_empty_folders(receipt.created_folders)
 
 
 def read_project(root, paths):
