@@ -47,148 +47,199 @@ class App:
         self.cancelled = threading.Event()
         self.busy = False
         self.signing_in = False
+        self.changing_account = False
 
+        self.pending_prompt = ""
+        self.build_window()
+        self.load_accounts()
+        self.load_recent_projects()
+        self.show_thread()
+        self.update_controls()
+        self.window.after(70, self.poll)
+
+    def build_window(self):
+        window = self.window
         window.title(service.APP_NAME)
-        window.geometry("1080x730")
-        window.minsize(820, 590)
+        window.geometry("1090x730")
+        window.minsize(770, 540)
         style = ttk.Style(window)
         style.theme_use("clam")
         available = {family.casefold() for family in font.families(window)}
-        family = "Segoe UI" if "segoe ui" in available else font.nametofont("TkDefaultFont").actual("family")
-        self.ui_font = (family, 10)
-        style.configure(".", background="#eef2f8", foreground="#202c41", font=self.ui_font)
-        style.configure("TButton", background="#ffffff", bordercolor="#c8d4e6",
+        self.family = "Segoe UI" if "segoe ui" in available else font.nametofont("TkDefaultFont").actual("family")
+        self.ui_font = (self.family, 10)
+        style.configure(".", background="#ffffff", foreground="#263148", font=self.ui_font)
+        style.configure("TButton", background="#ffffff", bordercolor="#dbe2ef",
                         lightcolor="#ffffff", darkcolor="#ffffff", padding=(10, 6))
-        style.map("TButton", background=[("active", "#e2ebfb"), ("disabled", "#e9edf4")])
-        style.configure("Accent.TButton", background="#244fc0", foreground="#ffffff",
-                        bordercolor="#244fc0", lightcolor="#244fc0", darkcolor="#244fc0")
-        style.map("Accent.TButton", background=[("active", "#1c409e"), ("disabled", "#cbd3e2")],
-                  foreground=[("disabled", "#344365")])
-        style.configure("Heading.TLabel", font=(family, 15, "bold"))
-        style.configure("Side.TLabel", font=(family, 10, "bold"))
-        style.configure("TNotebook", borderwidth=1, bordercolor="#c8d4e6")
-        style.configure("TNotebook.Tab", padding=(10, 5), background="#e2e9f5")
-        style.map("TNotebook.Tab", background=[("selected", "#ffffff")])
-        style.configure("TCombobox", fieldbackground="#ffffff", bordercolor="#c8d4e6")
+        style.map("TButton", background=[("active", "#edf2ff"), ("disabled", "#f5f6fa")])
+        style.configure("Accent.TButton", background="#304fbb", foreground="#ffffff",
+                        bordercolor="#304fbb", lightcolor="#304fbb", darkcolor="#304fbb")
+        style.map("Accent.TButton", background=[("active", "#243e9b"), ("disabled", "#e3e8f5")],
+                  foreground=[("disabled", "#68738b")])
+        style.configure("Sidebar.TFrame", background="#eef2fa")
+        style.configure("Sidebar.TLabel", background="#eef2fa")
+        style.configure("Brand.TLabel", background="#eef2fa", font=(self.family, 12, "bold"))
+        style.configure("Side.TLabel", font=(self.family, 10, "bold"))
+        style.configure("Title.TLabel", font=(self.family, 14, "bold"))
+        style.configure("Welcome.TLabel", font=(self.family, 21, "bold"))
+        style.configure("Muted.TLabel", foreground="#566078")
+        style.configure("Workspace.TNotebook", borderwidth=0, tabmargins=0,
+                        bordercolor="#ffffff", lightcolor="#ffffff", darkcolor="#ffffff")
+        style.layout("Workspace.TNotebook.Tab", [])
+        style.configure("TCombobox", fieldbackground="#ffffff", bordercolor="#dbe2ef")
         style.map("TCombobox", fieldbackground=[("readonly", "#ffffff")])
-        style.configure("Treeview", background="#ffffff", fieldbackground="#ffffff", rowheight=28, borderwidth=0)
-        style.map("Treeview", background=[("selected", "#dbe6ff")], foreground=[("selected", "#203f94")])
-        window.configure(background="#eef2f8")
+        style.configure("Treeview", background="#eef2fa", fieldbackground="#eef2fa", rowheight=31, borderwidth=0)
+        style.map("Treeview", background=[("selected", "#dbe5ff")], foreground=[("selected", "#203f94")])
+        window.configure(background="#ffffff")
 
-        panel = ttk.Frame(window, padding=(14, 10))
-        panel.pack(fill="both", expand=True)
-        header = ttk.Frame(panel)
-        header.pack(fill="x", pady=(0, 10))
-        ttk.Label(header, text=service.APP_NAME, style="Heading.TLabel").pack(side="left")
-        self.cancel = ttk.Button(header, text="Cancel sign-in", command=self.cancelled.set)
-        self.cancel.pack(side="right", padx=(6, 0))
-        self.disconnect = ttk.Button(header, text="Sign out", command=self.logout)
-        self.disconnect.pack(side="right", padx=(6, 0))
-        self.connect = ttk.Button(header, text="Continue with ChatGPT", command=self.login)
-        self.connect.pack(side="right", padx=(8, 0))
-        self.account = ttk.Combobox(header, state="readonly", width=24)
-        self.account.pack(side="right")
+        sidebar = ttk.Frame(window, style="Sidebar.TFrame", padding=(13, 14))
+        sidebar.pack(side="left", fill="y")
+        self.build_sidebar(sidebar)
+        body = ttk.Frame(window, padding=(16, 12, 16, 9))
+        body.pack(side="left", fill="both", expand=True)
+        self.build_header(body)
+        self.build_workspace(body)
+        self.build_composer(body)
+        window.bind("<Control-o>", lambda event: self.folder_button.invoke())
+        window.bind("<Control-f>", lambda event: self.thread_search.focus_set())
+        window.bind("<Control-n>", lambda event: self.new_thread_button.invoke())
+        window.bind("<Escape>", lambda event: self.tabs.select(self.chat_tab))
 
-        body = ttk.Frame(panel)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(1, weight=1)
-        body.rowconfigure(0, weight=1)
-        sidebar = ttk.Frame(body, padding=(0, 0, 12, 0))
-        sidebar.grid(row=0, column=0, sticky="nsew")
-        content = ttk.Frame(body)
-        content.grid(row=0, column=1, sticky="nsew")
-
-        ttk.Label(sidebar, text="Project", style="Side.TLabel").pack(anchor="w")
-        self.recent_picker = ttk.Combobox(sidebar, width=27, state="readonly")
-        self.recent_picker.pack(fill="x", pady=(4, 4))
+    def build_sidebar(self, sidebar):
+        ttk.Label(sidebar, text=service.APP_NAME, style="Brand.TLabel").pack(anchor="w", pady=(1, 12))
+        self.new_thread_button = ttk.Button(sidebar, text="New chat", command=self.new_thread, style="Accent.TButton")
+        self.new_thread_button.pack(fill="x")
+        ttk.Label(sidebar, text="Project", style="Sidebar.TLabel").pack(anchor="w", pady=(13, 3))
+        project_row = ttk.Frame(sidebar, style="Sidebar.TFrame")
+        project_row.pack(fill="x")
+        self.recent_picker = ttk.Combobox(project_row, width=17, state="readonly")
+        self.recent_picker.pack(side="left", fill="x", expand=True)
         self.recent_picker.bind("<<ComboboxSelected>>", self.choose_recent_folder)
-        self.folder_button = ttk.Button(sidebar, text="Open folder...", command=self.choose_folder)
-        self.folder_button.pack(fill="x")
-        self.git_button = ttk.Button(sidebar, text="Project changes", command=self.show_git)
-        self.git_button.pack(fill="x", pady=(4, 0))
-        ttk.Separator(sidebar).pack(fill="x", pady=11)
+        self.folder_button = ttk.Button(project_row, text="Open...", width=8, command=self.choose_folder)
+        self.folder_button.pack(side="right", padx=(5, 0))
 
-        row = ttk.Frame(sidebar)
-        row.pack(fill="x")
-        ttk.Label(row, text="Conversations", style="Side.TLabel").pack(side="left")
-        self.new_thread_button = ttk.Button(row, text="New", command=self.new_thread)
-        self.new_thread_button.pack(side="right")
         self.thread_query = tk.StringVar()
-        ttk.Label(sidebar, text="Search titles").pack(anchor="w", pady=(6, 1))
+        ttk.Label(sidebar, text="Find a chat by title", style="Sidebar.TLabel").pack(anchor="w", pady=(13, 3))
         self.thread_search = ttk.Entry(sidebar, textvariable=self.thread_query)
         self.thread_search.pack(fill="x", pady=(0, 5))
-        listing = ttk.Frame(sidebar)
+        listing = ttk.Frame(sidebar, style="Sidebar.TFrame")
         listing.pack(fill="both", expand=True)
         scroll = ttk.Scrollbar(listing, orient="vertical")
         scroll.pack(side="right", fill="y")
         self.thread_picker = ttk.Treeview(listing, show="tree", selectmode="browse", yscrollcommand=scroll.set)
-        self.thread_picker.column("#0", width=190, minwidth=150, stretch=True)
+        self.thread_picker.column("#0", width=185, minwidth=155, stretch=True)
         self.thread_picker.pack(side="left", fill="both", expand=True)
         scroll.configure(command=self.thread_picker.yview)
         self.thread_picker.bind("<<TreeviewSelect>>", self.pick_thread)
         self.thread_query.trace_add("write", self.filter_threads)
-        row = ttk.Frame(sidebar)
-        row.pack(fill="x", pady=(5, 0))
-        self.rename_thread_button = ttk.Button(row, text="Rename", command=self.rename_thread)
-        self.rename_thread_button.pack(side="left")
-        self.delete_thread_button = ttk.Button(row, text="Delete", command=self.delete_thread)
-        self.delete_thread_button.pack(side="left", padx=4)
-        self.import_thread_button = ttk.Button(sidebar, text="Import ChatGPT history...", command=self.import_history)
-        self.import_thread_button.pack(fill="x", pady=(5, 0))
 
-        model_row = ttk.Frame(content)
-        model_row.pack(fill="x", pady=(0, 5))
-        self.plan_text = tk.StringVar(value="Sign in to use your ChatGPT plan")
-        ttk.Label(model_row, textvariable=self.plan_text).pack(side="left")
-        ttk.Button(model_row, text="Manage usage", command=lambda: webbrowser.open(
+        self.chats_button = ttk.Menubutton(sidebar, text="Chat options", takefocus=True)
+        self.chats_button.pack(fill="x", pady=(8, 8))
+        self.chats_menu = self.popup_menu(self.chats_button)
+        self.chats_menu.add_command(label="Import ChatGPT history...", command=self.import_history)
+        self.chats_menu.add_separator()
+        self.chats_menu.add_command(label="Rename selected chat...", command=self.rename_thread)
+        self.chats_menu.add_command(label="Delete selected chat...", command=self.delete_thread)
+
+        self.account_row = ttk.Frame(sidebar, style="Sidebar.TFrame")
+        self.account_row.pack(fill="x")
+        self.account = ttk.Combobox(self.account_row, state="readonly", width=23)
+        self.connect = ttk.Button(self.account_row, text="Continue with ChatGPT", command=self.login)
+        self.cancel = ttk.Button(self.account_row, text="Cancel sign-in", command=self.cancelled.set)
+        self.plan_text = tk.StringVar(value="")
+        self.account_label = ttk.Label(self.account_row, textvariable=self.plan_text, style="Sidebar.TLabel",
+                                       wraplength=205, justify="left")
+        self.account_button = ttk.Menubutton(self.account_row, text="Account options", takefocus=True)
+        self.account_menu = self.popup_menu(self.account_button)
+        self.account_menu.add_command(label="Switch account...", command=self.choose_account)
+        self.account_menu.add_command(label="Sign out", command=self.logout)
+        self.account_menu.add_separator()
+        self.account_menu.add_command(label="Manage ChatGPT usage", command=lambda: webbrowser.open(
             "https://chatgpt.com/settings/usage"
-        )).pack(side="right")
-        self.model = ttk.Combobox(model_row, state="readonly", width=27)
-        self.model.pack(side="right", padx=6)
+        ))
 
-        self.tabs = ttk.Notebook(content)
+    def build_header(self, body):
+        header = ttk.Frame(body)
+        header.pack(fill="x", pady=(0, 8))
+        self.thread_heading = tk.StringVar()
+        ttk.Label(header, textvariable=self.thread_heading, style="Title.TLabel", wraplength=355).pack(side="left")
+        self.tools_button = ttk.Menubutton(header, text="Tools", takefocus=True)
+        self.tools_button.pack(side="right", padx=(6, 0))
+        self.tools_menu = self.popup_menu(self.tools_button)
+        self.tools_menu.add_command(label="Project changes (Git)", command=self.show_git)
+        self.tools_menu.add_command(label="Last command output", command=lambda: self.tabs.select(self.terminal_tab))
+        self.model = ttk.Combobox(header, state="readonly", width=18)
+        self.model.set("Choose a model")
+        self.model.pack(side="right")
+
+        subheader = ttk.Frame(body)
+        subheader.pack(fill="x")
+        ttk.Button(subheader, text="Chat", command=lambda: self.tabs.select(self.chat_tab)).pack(side="left")
+        self.review_button = ttk.Button(subheader, text="Review", command=lambda: self.tabs.select(self.review))
+        self.review_button.pack(side="left", padx=5)
+        self.view_heading = tk.StringVar()
+        ttk.Label(subheader, textvariable=self.view_heading, style="Muted.TLabel").pack(side="right")
+        ttk.Separator(body).pack(fill="x", pady=(6, 8))
+
+    def build_workspace(self, body):
+        self.tabs = ttk.Notebook(body, style="Workspace.TNotebook")
         self.tabs.pack(fill="both", expand=True)
-        conversation = ttk.Frame(self.tabs, padding=9)
-        self.tabs.add(conversation, text="Conversation")
-        self.thread_heading = tk.StringVar(value="Open a project folder")
-        ttk.Label(conversation, textvariable=self.thread_heading, style="Side.TLabel", wraplength=510).pack(anchor="w")
-        self.older_button = ttk.Button(conversation, text="Load earlier messages", command=self.load_earlier)
-        self.older_button.pack(anchor="w", pady=(5, 3))
-        self.transcript = self.text_view(conversation, height=8)
+        self.tabs.bind("<<NotebookTabChanged>>", self.view_changed)
+        self.chat_tab = ttk.Frame(self.tabs)
+        self.tabs.add(self.chat_tab, text="Chat")
+        self.older_button = ttk.Button(self.chat_tab, text="Load earlier messages", command=self.load_earlier)
+        self.older_button.pack(anchor="center", pady=(0, 5))
+        message_area = ttk.Frame(self.chat_tab)
+        message_area.pack(fill="both", expand=True)
+        self.transcript = self.text_view(message_area, height=7, flat=True)
         self.transcript.pack(fill="both", expand=True)
-        self.transcript.tag_configure("speaker", foreground="#244fc0", font=(family, 10, "bold"), spacing1=8)
-        self.transcript.tag_configure("message", spacing3=7)
-        self.review = ttk.Frame(self.tabs, padding=8)
+        self.transcript.tag_configure("speaker", foreground="#304fbb", font=(self.family, 10, "bold"), spacing1=10)
+        self.transcript.tag_configure("message", spacing3=11)
+        self.transcript.tag_configure("user", background="#edf2ff", lmargin1=16, lmargin2=16, rmargin=14)
+        self.transcript.tag_configure("assistant", lmargin1=16, lmargin2=16, rmargin=14)
+        self.transcript.tag_configure("activity", foreground="#59657e", lmargin1=16, lmargin2=16, rmargin=14)
+        self.welcome = ttk.Frame(message_area)
+        self.welcome_title = tk.StringVar()
+        self.welcome_hint = tk.StringVar()
+        ttk.Label(self.welcome, textvariable=self.welcome_title, style="Welcome.TLabel").pack()
+        ttk.Label(self.welcome, textvariable=self.welcome_hint, style="Muted.TLabel",
+                  wraplength=390, justify="center").pack(pady=(6, 12))
+        self.welcome_button = ttk.Button(self.welcome, style="Accent.TButton")
+        self.welcome_button.pack()
+
+        self.review = ttk.Frame(self.tabs, padding=(2, 2))
         self.tabs.add(self.review, text="Review")
         self.summary = tk.StringVar(value="Proposed changes will appear here")
-        ttk.Label(self.review, textvariable=self.summary, wraplength=515, justify="left").pack(anchor="w")
+        ttk.Label(self.review, textvariable=self.summary, wraplength=525, justify="left").pack(anchor="w")
         review_row = ttk.Frame(self.review)
-        review_row.pack(fill="x", pady=5)
+        review_row.pack(fill="x", pady=(8, 5))
         self.edit_picker = ttk.Combobox(review_row, state="readonly")
         self.edit_picker.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.edit_picker.bind("<<ComboboxSelected>>", self.show_diff)
-        self.apply = ttk.Button(review_row, text="Apply edit", command=self.apply_selected)
+        self.apply = ttk.Button(review_row, text="Apply edit", command=self.apply_selected, style="Accent.TButton")
         self.apply.pack(side="left")
         self.undo = ttk.Button(review_row, text="Undo last save", command=self.undo_save)
         self.undo.pack(side="left", padx=(6, 0))
         actions = ttk.Frame(self.review)
         actions.pack(fill="x", pady=(0, 5))
+        self.skip_edit = ttk.Button(actions, text="Skip edit", command=self.skip_selected_edit)
+        self.skip_edit.pack(side="left", padx=(0, 6))
         self.add_suggested = ttk.Button(actions, text="Review requested files", command=self.accept_suggested)
         self.add_suggested.pack(side="left", padx=(0, 6))
         self.run_command = ttk.Button(actions, text="Review command", command=self.approve_command)
         self.run_command.pack(side="left")
-        self.diff = self.text_view(self.review, height=8, wrap="none", fixed=True)
+        self.diff = self.text_view(self.review, height=7, wrap="none", fixed=True)
         self.diff.pack(fill="both", expand=True)
         self.diff.tag_configure("added", foreground="#176039", background="#e5f5ee")
         self.diff.tag_configure("removed", foreground="#9c2338", background="#fbeef0")
         horizontal = ttk.Scrollbar(self.review, orient="horizontal", command=self.diff.xview)
         horizontal.pack(fill="x")
         self.diff.configure(xscrollcommand=horizontal.set)
-        terminal = ttk.Frame(self.tabs, padding=8)
-        self.tabs.add(terminal, text="Command output")
-        self.terminal = self.text_view(terminal, height=8, fixed=True)
+
+        self.terminal_tab = ttk.Frame(self.tabs, padding=2)
+        self.tabs.add(self.terminal_tab, text="Command output")
+        self.terminal = self.text_view(self.terminal_tab, height=7, fixed=True)
         self.terminal.pack(fill="both", expand=True)
-        self.git_tab = ttk.Frame(self.tabs, padding=8)
+        self.git_tab = ttk.Frame(self.tabs, padding=2)
         self.tabs.add(self.git_tab, text="Project changes")
         git_actions = ttk.Frame(self.git_tab)
         git_actions.pack(fill="x", pady=(0, 6))
@@ -201,53 +252,95 @@ class App:
             button = ttk.Button(git_actions, text=label, command=lambda args=arguments: self.read_git(args))
             button.pack(side="left", padx=(0, 5))
             self.git_commands.append(button)
-        self.git_output = self.text_view(self.git_tab, height=8, fixed=True)
+        self.git_output = self.text_view(self.git_tab, height=7, fixed=True)
         self.git_output.pack(fill="both", expand=True)
 
-        file_row = ttk.Frame(content)
-        file_row.pack(fill="x", pady=(7, 2))
-        self.file_button = ttk.Button(file_row, text="Select files...", command=self.choose_files)
+    def build_composer(self, body):
+        self.composer = ttk.Frame(body)
+        self.composer.pack(fill="x", pady=(7, 0))
+        self.context_text = tk.StringVar(value="")
+        self.context_label = ttk.Label(self.composer, textvariable=self.context_text, style="Muted.TLabel",
+                                       wraplength=510, justify="left")
+        self.context_label.pack(fill="x", pady=(0, 5))
+        self.prompt = self.text_view(self.composer, height=3, editable=True)
+        self.prompt.pack(fill="x")
+        self.prompt_hint = ttk.Label(self.prompt.frame, text="Message Project File Assistant", style="Muted.TLabel")
+        self.prompt_hint.bind("<Button-1>", lambda event: self.prompt.focus_set())
+        self.prompt.bind("<FocusIn>", self.update_prompt_hint)
+        self.prompt.bind("<FocusOut>", self.update_prompt_hint)
+        self.prompt.bind("<<Modified>>", self.prompt_changed)
+        self.update_prompt_hint()
+        row = ttk.Frame(self.composer)
+        row.pack(fill="x", pady=(6, 0))
+        self.file_button = ttk.Button(row, text="Attach files", command=self.choose_files)
         self.file_button.pack(side="left")
-        self.clear_files_button = ttk.Button(file_row, text="Clear", command=self.clear_files)
-        self.clear_files_button.pack(side="left", padx=5)
-        self.file_text = tk.StringVar(value="No files selected")
-        ttk.Label(file_row, textvariable=self.file_text, wraplength=380, justify="left").pack(side="left", padx=4)
-        options = ttk.Frame(content)
-        options.pack(fill="x")
-        self.index_box = ttk.Checkbutton(options, text="Share filenames", variable=self.share_index)
-        self.index_box.pack(side="left")
-        self.output_box = ttk.Checkbutton(options, text="Include command output", variable=self.share_output)
-        self.output_box.pack(side="left", padx=(4, 0))
-        self.import_context_box = ttk.Checkbutton(options, text="Include imported messages", variable=self.share_import)
-        self.import_context_box.pack(side="left", padx=(4, 0))
-        ttk.Label(content, text="Ask about your project or describe a change").pack(anchor="w", pady=(6, 1))
-        self.prompt = self.text_view(content, height=3, editable=True)
-        self.prompt.pack(fill="x", pady=(0, 6))
-        row = ttk.Frame(content)
-        row.pack(fill="x")
-        self.submit = ttk.Button(row, text="Send request", style="Accent.TButton", command=self.submit_edit)
+        self.context_button = ttk.Menubutton(row, text="Context", takefocus=True)
+        self.context_button.pack(side="left", padx=6)
+        self.context_menu = self.popup_menu(self.context_button)
+        self.context_menu.add_checkbutton(label="Share project filenames", variable=self.share_index)
+        self.context_menu.add_checkbutton(label="Include command output in next message", variable=self.share_output)
+        self.context_menu.add_checkbutton(label="Include imported messages in next message", variable=self.share_import)
+        self.context_menu.add_separator()
+        self.context_menu.add_command(label="View attached files...", command=self.show_attached_files)
+        self.context_menu.add_command(label="Clear attached files", command=self.clear_files)
+        self.submit = ttk.Button(row, text="Send", style="Accent.TButton", command=self.submit_edit)
         self.submit.pack(side="right")
-        self.status = tk.StringVar(value="Sign in and open a folder to get started.")
-        ttk.Label(row, textvariable=self.status, wraplength=430, justify="left").pack(side="left", fill="x")
-        self.prompt.bind("<Control-Return>", self.send_shortcut)
-        window.bind("<Control-o>", lambda event: self.folder_button.invoke())
-        window.bind("<Control-f>", lambda event: self.thread_search.focus_set())
-        self.load_accounts()
-        self.update_controls()
-        self.window.after(70, self.poll)
+        ttk.Label(row, text="Shift+Enter for a new line", style="Muted.TLabel").pack(side="right", padx=8)
 
-    def text_view(self, parent, height, wrap="word", fixed=False, editable=False):
+        self.status = tk.StringVar(value="Sign in and open a folder to get started.")
+        ttk.Label(body, textvariable=self.status, wraplength=495, justify="left",
+                  style="Muted.TLabel").pack(fill="x", pady=(7, 0))
+        self.prompt.bind("<Return>", self.send_shortcut)
+        self.prompt.bind("<Control-Return>", self.send_shortcut)
+        self.prompt.bind("<Shift-Return>", self.newline_shortcut)
+        for option in (self.share_index, self.share_output, self.share_import):
+            option.trace_add("write", self.refresh_context)
+
+    @staticmethod
+    def popup_menu(button):
+        menu = tk.Menu(button, tearoff=False)
+        button.configure(menu=menu)
+        return menu
+
+    def text_view(self, parent, height, wrap="word", fixed=False, editable=False, flat=False):
         return ScrolledText(
             parent, height=height, wrap=wrap, state="normal" if editable else "disabled",
-            background="#ffffff", foreground="#202c41", insertbackground="#202c41",
-            relief="flat", borderwidth=0, highlightthickness=1,
-            highlightbackground="#d7e0ee", highlightcolor="#5276cf", padx=9, pady=6,
+            background="#ffffff", foreground="#263148", insertbackground="#263148",
+            relief="flat", borderwidth=0, highlightthickness=0 if flat else 1,
+            highlightbackground="#dbe2ef", highlightcolor="#5276cf", padx=10, pady=6,
             font="TkFixedFont" if fixed else self.ui_font, undo=editable,
         )
 
     def send_shortcut(self, event):
         self.submit.invoke()
         return "break"
+
+    def newline_shortcut(self, event):
+        self.prompt.insert("insert", "\n")
+        return "break"
+
+    def update_prompt_hint(self, event=None):
+        if self.prompt.get("1.0", "end-1c") or self.prompt.tk.call("focus") == str(self.prompt):
+            self.prompt_hint.place_forget()
+        else:
+            self.prompt_hint.place(x=11, y=7)
+
+    def prompt_changed(self, event=None):
+        if self.prompt.edit_modified():
+            self.prompt.edit_modified(False)
+            self.update_prompt_hint()
+
+    def view_changed(self, event=None):
+        active = self.tabs.select()
+        title = {str(self.review): "Review proposed changes", str(self.git_tab): "Project changes",
+                 str(self.terminal_tab): "Command output"}.get(active, "")
+        self.view_heading.set(title)
+
+    def choose_account(self):
+        if not self.busy:
+            self.changing_account = not self.changing_account
+            self.update_account_controls()
+            self.account.focus_set()
 
     def load_accounts(self, active=None):
         self.accounts = {"Add a ChatGPT account...": None}
@@ -274,31 +367,85 @@ class App:
             widget.configure(state="readonly" if enabled else "disabled")
         buttons = [
             (self.connect, not self.busy),
-            (self.disconnect, signed_in and not self.busy),
             (self.cancel, self.signing_in),
             (self.folder_button, not self.busy),
-            (self.git_button, self.project_folder is not None and not self.busy),
+            (self.tools_button, self.project_folder is not None and not self.busy),
             (self.file_button, self.project_folder is not None and not self.busy),
-            (self.clear_files_button, bool(self.files) and not self.busy),
+            (self.context_button, ready),
             (self.submit, ready),
             (self.apply, bool(self.edits) and signed_in and not self.busy),
+            (self.skip_edit, bool(self.edits) and signed_in and not self.busy),
             (self.undo, ready and self.last_save is not None),
             (self.new_thread_button, ready),
-            (self.delete_thread_button, ready and self.active_thread() is not None),
-            (self.rename_thread_button, ready and self.active_thread() is not None),
-            (self.import_thread_button, ready),
+            (self.chats_button, ready),
             (self.thread_search, ready),
             (self.older_button, ready and self.has_earlier),
-            (self.index_box, ready),
-            (self.output_box, ready and bool(self.command_output)),
-            (self.import_context_box, ready and self.imported_thread),
             (self.add_suggested, ready and bool(self.suggested)),
             (self.run_command, ready and self.suggested_command is not None and not self.edits),
+            (self.welcome_button, not self.busy),
         ]
         for widget, enabled in buttons:
             widget.state(["!disabled"] if enabled else ["disabled"])
         for widget in self.git_commands:
             widget.state(["!disabled"] if self.project_folder is not None and not self.busy else ["disabled"])
+        selected = ready and self.active_thread() is not None
+        self.chats_menu.entryconfigure(0, state="normal" if ready else "disabled")
+        for entry in (2, 3):
+            self.chats_menu.entryconfigure(entry, state="normal" if selected else "disabled")
+        self.tools_menu.entryconfigure(1, state="normal" if self.command_output else "disabled")
+        self.context_menu.entryconfigure(1, state="normal" if self.command_output else "disabled")
+        self.context_menu.entryconfigure(2, state="normal" if self.imported_thread else "disabled")
+        self.context_menu.entryconfigure(4, state="normal" if self.files else "disabled")
+        self.context_menu.entryconfigure(5, state="normal" if self.files else "disabled")
+        pending = len(self.edits) + bool(self.suggested) + bool(self.suggested_command)
+        self.review_button.configure(text="Review ({})".format(pending) if pending else "Review")
+        self.review_button.state(["!disabled"] if pending or self.last_save else ["disabled"])
+        if self.has_earlier:
+            if not self.older_button.winfo_manager():
+                self.older_button.pack(anchor="center", pady=(0, 5), before=self.welcome.master)
+        else:
+            self.older_button.pack_forget()
+        self.update_account_controls()
+        self.refresh_context()
+
+    def update_account_controls(self):
+        signed_in = self.session is not None
+        widgets = []
+        if self.signing_in:
+            widgets.append((self.cancel, (0, 0)))
+        elif not signed_in or self.changing_account:
+            if len(self.accounts) > 1 or self.changing_account:
+                widgets.append((self.account, (0, 5)))
+            widgets.append((self.connect, (0, 0)))
+        if signed_in:
+            widgets.extend(((self.account_label, (6, 3)), (self.account_button, (0, 0))))
+        desired = tuple(widget for widget, _ in widgets)
+        if tuple(self.account_row.pack_slaves()) != desired:
+            for widget in self.account_row.pack_slaves():
+                widget.pack_forget()
+            for widget, padding in widgets:
+                widget.pack(fill="x", pady=padding)
+        self.account_button.state(["disabled"] if self.busy else ["!disabled"])
+
+    def refresh_context(self, *args):
+        labels = []
+        if self.files:
+            names = ", ".join(path.name for path in self.files[:3])
+            if len(self.files) > 3:
+                names += " +{}".format(len(self.files) - 3)
+            labels.append("Attached: " + names)
+        if self.share_index.get():
+            labels.append("Filenames on")
+        if self.share_output.get():
+            labels.append("Command output included")
+        if self.share_import.get():
+            labels.append("Imported messages included")
+        self.context_text.set("  |  ".join(labels))
+        if labels:
+            if not self.context_label.winfo_manager():
+                self.context_label.pack(fill="x", pady=(0, 5), before=self.prompt.frame)
+        else:
+            self.context_label.pack_forget()
 
     def work(self, label, operation, finish):
         self.busy = True
@@ -322,6 +469,9 @@ class App:
             self.busy = self.signing_in = False
             try:
                 if error:
+                    if self.pending_prompt:
+                        self.pending_prompt = ""
+                        self.show_thread()
                     raise error
                 finish(result)
             except service.SessionExpired as expired:
@@ -347,7 +497,8 @@ class App:
         def connected(result):
             old_session = self.session
             self.session, self.model_ids = result
-            self.plan_text.set("Using ChatGPT plan")
+            self.changing_account = False
+            self.plan_text.set(self.session.account.label)
             self.model["values"] = tuple(self.model_ids)
             self.model.current(0)
             self.load_accounts(self.session.account)
@@ -373,7 +524,9 @@ class App:
         self.model_ids.clear()
         self.model.set("")
         self.model["values"] = ()
-        self.plan_text.set("Sign in to use your ChatGPT plan")
+        self.changing_account = False
+        self.plan_text.set("")
+        self.model.set("Choose a model")
         self.clear_files()
         self.load_recent_projects()
         self.load_threads()
@@ -435,6 +588,7 @@ class App:
             self.switch_thread()
 
     def switch_thread(self):
+        self.pending_prompt = ""
         self.reset_review()
         self.prompt.delete("1.0", "end")
         self.command_output = ""
@@ -444,7 +598,7 @@ class App:
         self.imported_thread = self.conversations.is_imported(self.selected_thread)
         self.set_text(self.terminal, "")
         self.show_thread()
-        self.tabs.select(0)
+        self.tabs.select(self.chat_tab)
         self.update_controls()
 
     @staticmethod
@@ -460,25 +614,43 @@ class App:
         self.has_earlier = len(rows) > 50
         rows = rows[-50:]
         self.earliest_entry = rows[0][0] if rows else None
-        heading = self.threads.get(thread, "New conversation" if self.project_folder else "Open a project folder")
+        heading = self.threads.get(thread, "New chat")
         if self.imported_thread:
             heading += " · Imported"
         self.thread_heading.set(heading)
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
-        if rows:
+        if rows or self.pending_prompt:
+            self.welcome.place_forget()
             self.write_messages("end-1c", rows)
+            if self.pending_prompt:
+                self.write_messages("end-1c", [(None, "You", self.pending_prompt)])
+                self.transcript.insert("end-1c", "Waiting for a response...\n", "activity")
             self.transcript.see("end")
         else:
-            prompt = ("Describe a task below to start this conversation." if self.project_folder else
-                      "Open a project folder from the sidebar, then start a conversation.")
-            self.transcript.insert("1.0", prompt)
+            self.show_welcome()
         self.transcript.configure(state="disabled")
+
+    def show_welcome(self):
+        self.welcome.place(relx=0.5, rely=0.42, anchor="center", relwidth=0.92)
+        if not self.session:
+            self.welcome_title.set("Work on your project")
+            self.welcome_hint.set("Sign in with your ChatGPT account to start a conversation.")
+            self.welcome_button.configure(text="Continue with ChatGPT", command=self.login)
+        elif not self.project_folder:
+            self.welcome_title.set("Open a project")
+            self.welcome_hint.set("Choose the folder where you want to ask questions, edit files, or run tests.")
+            self.welcome_button.configure(text="Choose a folder", command=self.choose_folder)
+        else:
+            self.welcome_title.set("What are you working on?")
+            self.welcome_hint.set("Ask a question or describe a change. Attach project files if the assistant needs them.")
+            self.welcome_button.configure(text="Start typing", command=self.prompt.focus_set)
 
     def write_messages(self, position, rows):
         chunks = []
         for _, role, text in rows:
-            chunks.extend((role + "\n", "speaker", text + "\n", "message"))
+            align = "user" if role == "You" else "assistant" if role == "Assistant" else "activity"
+            chunks.extend((role + "\n", ("speaker", align), text + "\n", ("message", align)))
         if chunks:
             self.transcript.insert(position, *chunks)
 
@@ -495,15 +667,11 @@ class App:
         self.update_controls()
 
     def new_thread(self):
-        title = simpledialog.askstring("New conversation", "Name", parent=self.window)
-        if title and title.strip():
-            try:
-                identifier = self.conversations.create(
-                    self.session.account.client_id, self.project_folder, title.strip()[:80]
-                )
-                self.load_threads(identifier)
-            except sqlite3.Error as error:
-                self.status.set(str(error))
+        self.selected_thread = None
+        self.thread_query.set("")
+        self.switch_thread()
+        self.status.set("Ready for a new chat.")
+        self.prompt.focus_set()
 
     def delete_thread(self):
         if messagebox.askyesno("Delete conversation", "Delete this conversation from this PC?", parent=self.window):
@@ -597,12 +765,14 @@ class App:
         self.recent_folders = self.conversations.recent_projects(self.session.account.client_id) if self.session else []
         self.recent_picker["values"] = self.recent_folders
         if self.project_folder:
-            self.recent_picker.set(str(self.project_folder))
+            self.recent_picker.set(self.project_folder.name or str(self.project_folder))
         else:
-            self.recent_picker.set("No folder selected")
+            self.recent_picker.set("No project open")
 
     def choose_recent_folder(self, event=None):
-        self.open_project(self.recent_picker.get())
+        index = self.recent_picker.current()
+        if index >= 0:
+            self.open_project(self.recent_folders[index])
 
     def choose_folder(self):
         selected = filedialog.askdirectory(parent=self.window, mustexist=True)
@@ -632,9 +802,11 @@ class App:
 
     def clear_files(self):
         self.files = []
-        self.file_text.set("No files selected")
-        self.reset_review()
         self.update_controls()
+
+    def show_attached_files(self):
+        names = [path.relative_to(self.project_folder).as_posix() for path in self.files]
+        messagebox.showinfo("Attached project files", "\n".join(names), parent=self.window)
 
     def show_git(self):
         self.tabs.select(self.git_tab)
@@ -665,17 +837,17 @@ class App:
         names = filedialog.askopenfilenames(parent=self.window, initialdir=str(self.project_folder))
         if not names:
             return
-        selected = [Path(name) for name in names]
+        selected = list(dict.fromkeys(self.files + [Path(name) for name in names]))
         try:
-            snapshots = project.read_project(self.project_folder, selected)
+            project.read_project(self.project_folder, selected)
         except (ValueError, OSError) as error:
             self.status.set(str(error))
             return
         self.files = selected
-        self.file_text.set(", ".join(snapshots))
-        self.reset_review()
-        self.status.set("Selected {} file(s)".format(len(selected)))
+        self.status.set("{} project file(s) attached.".format(len(selected)))
         self.update_controls()
+        self.tabs.select(self.chat_tab)
+        self.prompt.focus_set()
 
     def submit_edit(self):
         task = self.prompt.get("1.0", "end-1c").strip()
@@ -719,8 +891,9 @@ class App:
             return snapshots, summary, edits, suggested, command
 
         def show(response):
+            self.pending_prompt = ""
             self.snapshots, summary, self.edits, self.suggested, self.suggested_command = response
-            self.summary.set(summary)
+            self.summary.set(summary if len(summary) <= 320 else summary[:317] + "...")
             if self.prompt.get("1.0", "end-1c").strip() == task and not self.suggested:
                 self.prompt.delete("1.0", "end")
             self.share_output.set(False)
@@ -728,10 +901,12 @@ class App:
             self.show_thread()
             self.refresh_review()
             actionable = self.edits or self.suggested or self.suggested_command
-            self.tabs.select(1 if actionable else 0)
-            self.status.set("Review the proposal." if actionable else "Response received.")
+            self.status.set("Open Review to see the proposal." if actionable else "Response received.")
 
         self.reset_review()
+        self.pending_prompt = task
+        self.tabs.select(self.chat_tab)
+        self.show_thread()
         self.work("Waiting for the model…", ask, show)
 
     def accept_suggested(self):
@@ -746,15 +921,16 @@ class App:
             selected = list(dict.fromkeys(
                 self.files + [project.relative_file(self.project_folder, name) for name in names]
             ))
-            snapshots = project.read_project(self.project_folder, selected)
+            project.read_project(self.project_folder, selected)
         except (OSError, ValueError) as error:
             self.status.set(str(error))
             return
         self.files = selected
-        self.file_text.set(", ".join(snapshots))
         self.suggested = []
         self.status.set("Requested files added. Send the request to share them.")
         self.update_controls()
+        self.tabs.select(self.chat_tab)
+        self.prompt.focus_set()
 
     def approve_command(self):
         try:
@@ -783,7 +959,7 @@ class App:
         def complete(result):
             self.command_output = formatted + "\n\n" + result
             self.set_text(self.terminal, self.command_output)
-            self.tabs.select(2)
+            self.tabs.select(self.terminal_tab)
             self.status.set("Command finished. Its output stays local unless you include it.")
             exit_summary = result.split("\n", 1)[0]
             self.conversations.append(thread, ("Local action", "Ran {}. {}.".format(Path(argv[0]).name, exit_summary)))
@@ -825,8 +1001,7 @@ class App:
             return
         self.last_save = (name, self.snapshots[name], self.edits.pop(name))
         self.refresh_review()
-        if self.tabs.index(self.tabs.select()) != 1:
-            self.tabs.select(1)
+        self.tabs.select(self.review)
         self.status.set("Saved " + name)
         self.update_controls()
         try:
@@ -834,6 +1009,13 @@ class App:
             self.show_thread()
         except sqlite3.Error:
             self.status.set("Saved " + name + ". Could not update conversation history.")
+
+    def skip_selected_edit(self):
+        name = self.edit_picker.get()
+        self.edits.pop(name)
+        self.refresh_review()
+        self.status.set("Skipped the proposed edit to " + name)
+        self.update_controls()
 
     def undo_save(self):
         name, original, content = self.last_save
@@ -847,8 +1029,6 @@ class App:
         self.last_save = None
         if original.raw is None:
             self.files = [path for path in self.files if path != original.path]
-            self.file_text.set(", ".join(path.relative_to(self.project_folder).as_posix() for path in self.files)
-                               or "Only selected UTF-8 files are sent with your request")
         self.status.set("Undid the save to " + name)
         self.update_controls()
         try:
