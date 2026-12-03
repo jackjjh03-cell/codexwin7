@@ -1,15 +1,19 @@
+import base64
+import hashlib
 import io
 import json
 import sys
 import tempfile
 import time
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import build_opener, ProxyHandler
 
-import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
+import rsa
 
 import commands
 import project
@@ -123,6 +127,29 @@ class Workflows(unittest.TestCase):
 
 
 class SignIn(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.public, cls.private = rsa.newkeys(2048)
+
+    @staticmethod
+    def encode(raw):
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    def token(self, audience, nonce):
+        header = {"alg": "RS256", "kid": "fixture"}
+        claims = {"sub": "user", "iss": service.ISSUER, "aud": audience,
+                  "exp": int(time.time()) + 300, "nonce": nonce}
+        data = ".".join(self.encode(json.dumps(part).encode("ascii")) for part in (header, claims))
+        signature = rsa.sign(data.encode("ascii"), self.private, "SHA-256")
+        return data + "." + self.encode(signature)
+
+    def jwks(self):
+        def encode_number(number):
+            return self.encode(number.to_bytes((number.bit_length() + 7) // 8, "big"))
+
+        return {"keys": [{"kty": "RSA", "kid": "fixture", "use": "sig",
+                          "n": encode_number(self.public.n), "e": encode_number(self.public.e)}]}
+
     def test_dynamic_registration_uses_issued_id_and_exact_callback(self):
         class BrowserCallback:
             def __init__(self, address, handler):
@@ -155,16 +182,70 @@ class SignIn(unittest.TestCase):
         verify.assert_called_once_with("signed", "oaiapp_new", params["nonce"][0])
 
     def test_rejects_bad_nonce_and_audience(self):
-        private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        identity = {"sub": "user", "iss": service.ISSUER, "aud": "app",
-                    "exp": int(time.time()) + 300, "nonce": "nonce"}
-        token = jwt.encode(identity, private, algorithm="RS256", headers={"kid": "fixture"})
-        with patch.object(service.jwt, "PyJWKClient") as jwks:
-            jwks.return_value.get_signing_key_from_jwt.return_value.key = private.public_key()
+        token = self.token("app", "nonce")
+        with patch.object(service, "get_json", return_value=self.jwks()):
             self.assertEqual(service.verify_identity(token, "app", "nonce")["sub"], "user")
             for audience, nonce in [("app", "wrong"), ("wrong", "nonce")]:
                 with self.subTest(audience=audience, nonce=nonce), self.assertRaises(service.ServiceError):
                     service.verify_identity(token, audience, nonce)
+            header, payload, signature = token.split(".")
+            wrong_signature = ("A" if signature[0] != "A" else "B") + signature[1:]
+            with self.assertRaises(service.ServiceError):
+                service.verify_identity(".".join((header, payload, wrong_signature)), "app", "nonce")
+
+    def test_browser_loopback_and_plan_catalog(self):
+        opened = {}
+        statuses = []
+        browser_worker = []
+        session_id = "oaiapp_integration_fixture"
+
+        def browser(url):
+            opened.update({key: values[0] for key, values in parse_qs(urlsplit(url).query).items()})
+
+            def callback():
+                client = build_opener(ProxyHandler({}))
+                for state in ("incorrect-state", opened["state"]):
+                    query = urlencode({"state": state, "code": "fixture-code", "client_id": session_id})
+                    try:
+                        with client.open(opened["redirect_uri"] + "?" + query, timeout=2) as response:
+                            statuses.append(response.status)
+                    except HTTPError as error:
+                        statuses.append(error.code)
+                        error.close()
+
+            worker = threading.Thread(target=callback, daemon=True)
+            browser_worker.append(worker)
+            worker.start()
+            return True
+
+        def json_fixture(url, **kwargs):
+            if url == service.TOKEN:
+                form = kwargs["form"]
+                self.assertEqual(form["client_id"], session_id)
+                self.assertEqual(form["redirect_uri"], opened["redirect_uri"])
+                challenge = self.encode(hashlib.sha256(form["code_verifier"].encode("ascii")).digest())
+                self.assertEqual(challenge, opened["code_challenge"])
+                return {"id_token": self.token(session_id, opened["nonce"]), "access_token": "fixture",
+                        "scope": service.PLAN_SCOPE, "expires_in": 3600}
+            if url.endswith("/jwks.json"):
+                return self.jwks()
+            self.assertEqual(url, service.RESOURCE + "/models")
+            self.assertEqual(kwargs["bearer"], "fixture")
+            return {"models": [{"slug": "fixture", "visibility": "list"}]}
+
+        # Skip when a test sandbox does not permit binding a loopback socket.
+        try:
+            with service.HTTPServer(("127.0.0.1", 0), service.CallbackHandler):
+                pass
+        except PermissionError:
+            self.skipTest("Loopback sockets are unavailable")
+        with patch.object(service.webbrowser, "open", side_effect=browser), \
+                patch.object(service, "get_json", side_effect=json_fixture):
+            session = service.sign_in("urn:uuid:fixture")
+            self.assertEqual(session.account.client_id, session_id)
+            self.assertEqual(service.models(session), {"fixture": "fixture"})
+        browser_worker[0].join(timeout=3)
+        self.assertEqual(statuses, [400, 200])
 
 
 class ModelRequest(unittest.TestCase):

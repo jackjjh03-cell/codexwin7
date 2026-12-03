@@ -4,15 +4,17 @@ import base64
 import hashlib
 import json
 import secrets
+import ssl
 import time
 import webbrowser
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-import jwt
+import certifi
+import rsa
 
 APP_NAME = "Project File Assistant"
 ISSUER = "https://auth.openai.com"
@@ -36,7 +38,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-OPENER = build_opener(NoRedirect())
+# The operating system's root certificates can be out of date on Windows 7.
+TLS_CONTEXT = ssl.create_default_context()
+TLS_CONTEXT.load_verify_locations(cafile=certifi.where())
+OPENER = build_opener(NoRedirect(), HTTPSHandler(context=TLS_CONTEXT))
 
 
 def request(url, *, bearer=None, form=None, body=None, stream=False):
@@ -62,7 +67,11 @@ def request(url, *, bearer=None, form=None, body=None, stream=False):
         if bearer and code == 403:
             raise ServiceError("This account or workspace did not allow the request. Check ChatGPT settings.") from None
         raise ServiceError("OpenAI returned HTTP {}.".format(code)) from None
-    except (URLError, OSError):
+    except URLError as error:
+        if isinstance(error.reason, ssl.SSLCertVerificationError):
+            raise ServiceError("Could not verify OpenAI's HTTPS certificate. Check your PC's clock.") from None
+        raise ServiceError("Could not reach OpenAI over HTTPS. Check your network, clock, and root certificates.") from None
+    except OSError:
         raise ServiceError("Could not reach OpenAI over HTTPS. Check your network, clock, and root certificates.") from None
 
 
@@ -171,25 +180,61 @@ def access_details(tokens, scope_optional=False):
     return token, time.monotonic() + lifetime
 
 
+def base64url(value):
+    return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+
+
 def verify_identity(id_token, client_id, nonce):
     try:
-        jwks = jwt.PyJWKClient(ISSUER + "/.well-known/jwks.json", timeout=10)
-        key = jwks.get_signing_key_from_jwt(id_token)
-        identity = jwt.decode(
-            id_token, key.key, algorithms=["RS256"], audience=client_id, issuer=ISSUER,
-            options={"require": ["iss", "aud", "exp", "sub", "nonce"]},
-        )
-        if not isinstance(identity["nonce"], str) or identity["nonce"] != nonce:
-            raise ValueError("Unexpected nonce")
+        if not isinstance(id_token, str) or len(id_token) > 32_768:
+            raise ValueError("Unexpected identity token")
+        encoded_header, encoded_payload, encoded_signature = id_token.split(".")
+        header = json.loads(base64url(encoded_header))
+        if (header.get("alg") != "RS256" or not isinstance(header.get("kid"), str)
+                or "crit" in header or ("b64" in header and header["b64"] is not True)):
+            raise ValueError("Unexpected signing header")
+        jwks = get_json(ISSUER + "/.well-known/jwks.json")
+        signing_keys = [key for key in jwks["keys"] if key.get("kid") == header["kid"]
+                        and key.get("use") in (None, "sig") and key.get("kty") == "RSA"
+                        and key.get("alg") in (None, "RS256")]
+        if len(signing_keys) != 1:
+            raise ValueError("Unknown signing key")
+        key = signing_keys[0]
+        modulus = int.from_bytes(base64url(key["n"]), "big")
+        exponent = int.from_bytes(base64url(key["e"]), "big")
+        if (not 2048 <= modulus.bit_length() <= 8192 or modulus % 2 != 1
+                or not 3 <= exponent < 2 ** 32 or exponent % 2 != 1):
+            raise ValueError("Unexpected RSA key")
+        signing_input = (encoded_header + "." + encoded_payload).encode("ascii")
+        signature = base64url(encoded_signature)
+        if (len(signature) != (modulus.bit_length() + 7) // 8
+                or int.from_bytes(signature, "big") >= modulus
+                or rsa.verify(signing_input, signature, rsa.PublicKey(modulus, exponent)) != "SHA-256"):
+            raise ValueError("Unexpected signature digest")
+        identity = json.loads(base64url(encoded_payload))
+        if identity["iss"] != ISSUER or identity["nonce"] != nonce:
+            raise ValueError("Unexpected issuer or nonce")
         audience = identity["aud"]
+        if isinstance(audience, str):
+            audience = [audience]
+        if not isinstance(audience, list) or not all(isinstance(item, str) for item in audience):
+            raise ValueError("Unexpected audience")
+        if client_id not in audience:
+            raise ValueError("Unexpected audience")
         authorized_party = identity.get("azp")
-        if (isinstance(audience, list) and len(audience) > 1 or authorized_party is not None):
+        if len(audience) > 1 or authorized_party is not None:
             if authorized_party != client_id:
                 raise ValueError("Unexpected authorized party")
+        now = int(time.time())
+        if type(identity["exp"]) is not int or identity["exp"] <= now:
+            raise ValueError("Expired identity")
+        for claim in ("iat", "nbf"):
+            if claim in identity and (type(identity[claim]) is not int or identity[claim] > now + 60):
+                raise ValueError("Premature identity")
         if not isinstance(identity["sub"], str) or not identity["sub"]:
             raise ValueError("Missing identity")
         return identity
-    except (jwt.PyJWTError, TypeError, ValueError, KeyError):
+    except (rsa.VerificationError, AttributeError, TypeError, ValueError, KeyError):
         raise ServiceError("Could not verify the ChatGPT sign-in. Try again.") from None
 
 
