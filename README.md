@@ -4,7 +4,7 @@ Project File Assistant is an independent desktop client for working in a local p
 
 ## Start
 
-1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.5.0.zip).
+1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.6.0.zip).
 2. On Windows 7 SP1, install [Python 3.8.10](https://www.python.org/downloads/release/python-3810/). Choose the installer that matches Windows, 32-bit or 64-bit. Keep Python Launcher and Tcl/Tk enabled.
 3. Double-click `Start.cmd`. On first launch it sets up a private environment using the libraries included in the release ZIP. A Git checkout downloads those libraries through pip.
 4. Click **Continue with ChatGPT** and finish the sign-in prompt in your browser. The app uses your eligible ChatGPT plan or credits.
@@ -15,6 +15,14 @@ Project File Assistant is an independent desktop client for working in a local p
 - Press **Enter** to send or **Shift+Enter** for a new line. When a reply proposes changes, **Review** shows how many items are waiting. Preview each diff before applying it. **Undo last save** restores the previous contents if the saved file hasn't changed.
 - Review the exact command before running a build or test. It runs with your Windows account's permissions. Command output stays on your PC unless you include it in a request.
 - Use **Tools → Project changes (Git)** to see Git status and diffs. Git must already be installed and available on PATH.
+
+## Run a project task
+
+1. Open the project folder, enable **Project task**, and describe the goal. Task mode enables filename discovery. You can turn it off under **Context** before sending.
+2. Open **Review** to approve requested file contents, individual edits, and local commands. The client continues after you resolve the proposed actions and keeps the original goal in context.
+3. A successful command shares its exit status with the next step. If a command fails, inspect its output and select **Continue task**. Use **Context** to include the output only if you want to share it.
+
+Select **Stop task** to stop follow-ups. A command you already approved can finish. A task runs in the current conversation. File edits and commands run on your computer, with ChatGPT providing the model online.
 
 ## Chat history
 

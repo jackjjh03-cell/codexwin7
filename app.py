@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import tkinter as tk
 import webbrowser
+from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -16,6 +17,17 @@ import project
 import service
 from conversations import Conversations
 from settings import Settings
+
+
+@dataclass
+class ProjectTask:
+    objective: str
+    model: str
+    steps: int = 0
+    actions: list = field(default_factory=list)
+    started: bool = False
+    paused: bool = False
+    requesting: bool = False
 
 
 class App:
@@ -48,6 +60,9 @@ class App:
         self.busy = False
         self.signing_in = False
         self.changing_account = False
+        self.task_run = None
+        self.task_mode = tk.BooleanVar(value=False)
+        self.previous_index_option = False
 
         self.pending_prompt = ""
         self.build_window()
@@ -227,6 +242,11 @@ class App:
         self.add_suggested.pack(side="left", padx=(0, 6))
         self.run_command = ttk.Button(actions, text="Review command", command=self.approve_command)
         self.run_command.pack(side="left")
+        self.skip_action_button = ttk.Menubutton(actions, text="Skip action", takefocus=True)
+        self.skip_action_button.pack(side="left", padx=(6, 0))
+        self.skip_action_menu = self.popup_menu(self.skip_action_button)
+        self.skip_action_menu.add_command(label="Skip requested files", command=self.skip_requested_files)
+        self.skip_action_menu.add_command(label="Skip command", command=self.skip_command)
         self.diff = self.text_view(self.review, height=7, wrap="none", fixed=True)
         self.diff.pack(fill="both", expand=True)
         self.diff.tag_configure("added", foreground="#176039", background="#e5f5ee")
@@ -285,7 +305,12 @@ class App:
         self.context_menu.add_command(label="Clear attached files", command=self.clear_files)
         self.submit = ttk.Button(row, text="Send", style="Accent.TButton", command=self.submit_edit)
         self.submit.pack(side="right")
-        ttk.Label(row, text="Shift+Enter for a new line", style="Muted.TLabel").pack(side="right", padx=8)
+        self.task_checkbox = ttk.Checkbutton(row, text="Project task", variable=self.task_mode,
+                                            command=self.toggle_task_mode)
+        self.task_checkbox.pack(side="left", padx=(0, 5))
+        self.continue_button = ttk.Button(row, text="Continue task", style="Accent.TButton",
+                                          command=self.resume_task)
+        self.stop_button = ttk.Button(row, text="Stop task", command=self.stop_task)
 
         self.status = tk.StringVar(value="Sign in and open a folder to get started.")
         ttk.Label(body, textvariable=self.status, wraplength=495, justify="left",
@@ -372,7 +397,8 @@ class App:
             (self.tools_button, self.project_folder is not None and not self.busy),
             (self.file_button, self.project_folder is not None and not self.busy),
             (self.context_button, ready),
-            (self.submit, ready),
+            (self.submit, ready and self.task_run is None),
+            (self.task_checkbox, ready and self.task_run is None),
             (self.apply, bool(self.edits) and signed_in and not self.busy),
             (self.skip_edit, bool(self.edits) and signed_in and not self.busy),
             (self.undo, ready and self.last_save is not None),
@@ -381,7 +407,8 @@ class App:
             (self.thread_search, ready),
             (self.older_button, ready and self.has_earlier),
             (self.add_suggested, ready and bool(self.suggested)),
-            (self.run_command, ready and self.suggested_command is not None and not self.edits),
+            (self.run_command, ready and self.suggested_command is not None and not self.edits and not self.suggested),
+            (self.skip_action_button, ready and (bool(self.suggested) or self.suggested_command is not None)),
             (self.welcome_button, not self.busy),
         ]
         for widget, enabled in buttons:
@@ -397,6 +424,8 @@ class App:
         self.context_menu.entryconfigure(2, state="normal" if self.imported_thread else "disabled")
         self.context_menu.entryconfigure(4, state="normal" if self.files else "disabled")
         self.context_menu.entryconfigure(5, state="normal" if self.files else "disabled")
+        self.skip_action_menu.entryconfigure(0, state="normal" if self.suggested else "disabled")
+        self.skip_action_menu.entryconfigure(1, state="normal" if self.suggested_command is not None else "disabled")
         pending = len(self.edits) + bool(self.suggested) + bool(self.suggested_command)
         self.review_button.configure(text="Review ({})".format(pending) if pending else "Review")
         self.review_button.state(["!disabled"] if pending or self.last_save else ["disabled"])
@@ -406,7 +435,30 @@ class App:
         else:
             self.older_button.pack_forget()
         self.update_account_controls()
+        self.update_task_controls()
         self.refresh_context()
+
+    def toggle_task_mode(self):
+        if self.task_mode.get():
+            self.previous_index_option = self.share_index.get()
+            self.share_index.set(True)
+            self.status.set("Project tasks use filenames to find files and pause for your approval.")
+        else:
+            self.share_index.set(self.previous_index_option)
+            self.status.set("Ready.")
+
+    def update_task_controls(self):
+        if self.task_run:
+            self.submit.pack_forget()
+            self.stop_button.pack(side="right")
+            if self.task_run.paused and not self.busy:
+                self.continue_button.pack(side="right", padx=(0, 6))
+            else:
+                self.continue_button.pack_forget()
+        else:
+            self.stop_button.pack_forget()
+            self.continue_button.pack_forget()
+            self.submit.pack(side="right")
 
     def update_account_controls(self):
         signed_in = self.session is not None
@@ -469,7 +521,11 @@ class App:
             self.busy = self.signing_in = False
             try:
                 if error:
-                    if self.pending_prompt:
+                    step_failed = self.task_run and self.task_run.requesting
+                    if step_failed:
+                        self.task_run.requesting = False
+                        self.task_run.paused = True
+                    if self.pending_prompt or step_failed:
                         self.pending_prompt = ""
                         self.show_thread()
                     raise error
@@ -588,6 +644,7 @@ class App:
             self.switch_thread()
 
     def switch_thread(self):
+        self.task_run = None
         self.pending_prompt = ""
         self.reset_review()
         self.prompt.delete("1.0", "end")
@@ -620,11 +677,12 @@ class App:
         self.thread_heading.set(heading)
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
-        if rows or self.pending_prompt:
+        if rows or self.pending_prompt or (self.task_run and self.task_run.requesting):
             self.welcome.place_forget()
             self.write_messages("end-1c", rows)
             if self.pending_prompt:
                 self.write_messages("end-1c", [(None, "You", self.pending_prompt)])
+            if self.pending_prompt or (self.task_run and self.task_run.requesting):
                 self.transcript.insert("end-1c", "Waiting for a response...\n", "activity")
             self.transcript.see("end")
         else:
@@ -791,6 +849,7 @@ class App:
             self.project_folder = folder
             self.set_text(self.git_output, "")
             self.clear_files()
+            self.task_mode.set(False)
             self.share_index.set(False)
             self.thread_query.set("")
             self.load_recent_projects()
@@ -850,70 +909,143 @@ class App:
         self.prompt.focus_set()
 
     def submit_edit(self):
-        task = self.prompt.get("1.0", "end-1c").strip()
-        if not task:
+        objective = self.prompt.get("1.0", "end-1c").strip()
+        if not objective:
             self.status.set("Describe the edit first.")
             return
-        if len(task) > 12_000:
+        if len(objective) > 12_000:
             self.status.set("Shorten your request to 12,000 characters.")
             return
-        session = self.session
         model = self.model_ids[self.model.get()]
-        folder = self.project_folder
-        paths = list(self.files)
-        discover = self.share_index.get()
-        include_output = self.share_output.get()
-        command_output = self.command_output if include_output else ""
-        thread = self.active_thread()
         try:
-            if not thread:
-                thread = self.conversations.create(session.account.client_id, folder, task.splitlines()[0][:80])
+            if not self.active_thread():
+                thread = self.conversations.create(
+                    self.session.account.client_id, self.project_folder, objective.splitlines()[0][:80],
+                )
                 self.load_threads(thread)
-                self.prompt.insert("1.0", task)
-            history = self.conversations.context(thread, include_imported=self.share_import.get())
+                self.prompt.insert("1.0", objective)
         except sqlite3.Error as error:
             self.status.set(str(error))
             return
+        if self.task_mode.get():
+            self.task_run = ProjectTask(objective, model)
+        self.request_step(objective, model, new_message=True)
+
+    def request_step(self, objective, model, *, new_message=False):
+        session = self.session
+        folder = self.project_folder
+        thread = self.active_thread()
+        paths = list(self.files)
+        discover = self.share_index.get()
+        command_output = self.command_output if self.share_output.get() else ""
+        task = self.task_run
+        try:
+            history = self.conversations.context(thread, include_imported=self.share_import.get())
+        except sqlite3.Error as error:
+            if task:
+                task.paused = True
+            self.status.set(str(error))
+            self.update_controls()
+            return
+        options = {"history": history, "command_output": command_output}
+        if task:
+            task.steps += 1
+            task.requesting = True
+            task.paused = False
+            options["task_progress"] = task.actions[-32:]
 
         def ask():
             snapshots = project.read_project(folder, paths)
             file_texts = {name: snapshot.text for name, snapshot in snapshots.items()}
             index = [name for name in project.project_index(folder) if name not in snapshots] if discover else []
-            reply = service.propose(session, model, task, file_texts, history=history,
-                                    index=index, command_output=command_output)
+            reply = service.propose(session, model, objective, file_texts, index=index, **options)
             summary, edits, destinations, suggested, command = project.parse_proposal(
                 reply, snapshots, root=folder, index=index
             )
             if command is not None:
                 command = commands.validate(command)
             snapshots.update(destinations)
-            self.conversations.append(thread, ("You", task), ("Assistant", summary))
             return snapshots, summary, edits, suggested, command
 
         def show(response):
             self.pending_prompt = ""
-            self.snapshots, summary, self.edits, self.suggested, self.suggested_command = response
+            if task and self.task_run is not task:
+                self.show_thread()
+                self.status.set("Project task stopped.")
+                return
+            snapshots, summary, edits, suggested, command = response
+            messages = [("You", objective)] if new_message else []
+            try:
+                self.conversations.append(thread, *messages, ("Assistant", summary))
+            except sqlite3.Error:
+                if task:
+                    task.requesting = False
+                    task.paused = True
+                self.show_thread()
+                raise
+            self.snapshots, self.edits, self.suggested, self.suggested_command = snapshots, edits, suggested, command
+            if task:
+                task.requesting = False
+                task.started = True
             self.summary.set(summary if len(summary) <= 320 else summary[:317] + "...")
-            if self.prompt.get("1.0", "end-1c").strip() == task and not self.suggested:
+            if new_message and self.prompt.get("1.0", "end-1c").strip() == objective and (task or not self.suggested):
                 self.prompt.delete("1.0", "end")
             self.share_output.set(False)
             self.share_import.set(False)
             self.show_thread()
             self.refresh_review()
             actionable = self.edits or self.suggested or self.suggested_command
-            self.status.set("Open Review to see the proposal." if actionable else "Response received.")
+            if task and not actionable:
+                self.task_run = None
+            if actionable:
+                self.status.set("Open Review to approve the next action." if task else "Open Review to see the proposal.")
+            else:
+                self.status.set("Project task summary is in the chat." if task else "Response received.")
 
         self.reset_review()
-        self.pending_prompt = task
+        self.pending_prompt = objective if new_message else ""
         self.tabs.select(self.chat_tab)
         self.show_thread()
-        self.work("Waiting for the model…", ask, show)
+        label = "Project task · step {}".format(task.steps) if task else "Waiting for the model…"
+        self.work(label, ask, show)
+
+    def continue_task(self, action=None):
+        task = self.task_run
+        if not task:
+            return
+        if action:
+            task.actions.append(action)
+        if self.edits or self.suggested or self.suggested_command or task.paused or self.busy:
+            return
+        self.request_step(task.objective, task.model, new_message=not task.started)
+
+    def resume_task(self):
+        if self.task_run:
+            self.task_run.paused = False
+            self.continue_task()
+
+    def stop_task(self):
+        if not self.task_run:
+            return
+        requesting = self.task_run.requesting
+        self.task_run = None
+        self.pending_prompt = ""
+        self.show_thread()
+        if self.busy:
+            state = "The pending response will be ignored." if requesting else "The approved command can finish running."
+            self.status.set("Project task stopped. " + state)
+        else:
+            self.status.set("Project task stopped.")
+        self.update_controls()
 
     def accept_suggested(self):
         names = self.suggested
+        active_task = self.task_run is not None
+        explanation = ("Share these files as the project task continues?" if active_task else
+                       "Include these files with your selection for the next request?")
         if not messagebox.askyesno(
             "Add requested files",
-            "Include these files with your selection for the next request?\n\n" + "\n".join(names),
+            explanation + "\n\n" + "\n".join(names),
             parent=self.window,
         ):
             return
@@ -927,6 +1059,11 @@ class App:
             return
         self.files = selected
         self.suggested = []
+        if active_task:
+            self.status.set("Requested files approved.")
+            self.update_controls()
+            self.continue_task("Approved reading " + ", ".join(names))
+            return
         self.status.set("Requested files added. Send the request to share them.")
         self.update_controls()
         self.tabs.select(self.chat_tab)
@@ -962,10 +1099,29 @@ class App:
             self.tabs.select(self.terminal_tab)
             self.status.set("Command finished. Its output stays local unless you include it.")
             exit_summary = result.split("\n", 1)[0]
-            self.conversations.append(thread, ("Local action", "Ran {}. {}.".format(Path(argv[0]).name, exit_summary)))
+            action = "Ran {}. {}.".format(Path(argv[0]).name, exit_summary)
+            self.conversations.append(thread, ("Local action", action))
             self.show_thread()
+            if self.task_run and exit_summary != "Exit code 0":
+                self.task_run.paused = True
+                self.status.set("Check the output. Use Context to share it, then select Continue task.")
+            self.continue_task(action)
 
         self.work("Running approved command…", lambda: commands.run(argv, folder), complete)
+
+    def skip_requested_files(self):
+        names = ", ".join(self.suggested)
+        self.suggested = []
+        self.status.set("Skipped the requested files.")
+        self.update_controls()
+        self.continue_task("User declined to share " + names)
+
+    def skip_command(self):
+        name = self.suggested_command[0]
+        self.suggested_command = None
+        self.status.set("Skipped " + name)
+        self.update_controls()
+        self.continue_task("User declined to run " + name)
 
     def refresh_review(self):
         self.edit_picker["values"] = tuple(self.edits)
@@ -1009,6 +1165,7 @@ class App:
             self.show_thread()
         except sqlite3.Error:
             self.status.set("Saved " + name + ". Could not update conversation history.")
+        self.continue_task("Saved " + name)
 
     def skip_selected_edit(self):
         name = self.edit_picker.get()
@@ -1016,6 +1173,7 @@ class App:
         self.refresh_review()
         self.status.set("Skipped the proposed edit to " + name)
         self.update_controls()
+        self.continue_task("Skipped the proposed edit to " + name)
 
     def undo_save(self):
         name, original, content = self.last_save

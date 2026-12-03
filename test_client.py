@@ -325,6 +325,18 @@ class ModelRequest(unittest.TestCase):
             with self.assertRaisesRegex(service.ServiceError, "before completion"):
                 service.propose(self.session, "test-model", "edit", {"a": "text"})
 
+    def test_task_followup_sends_local_results_without_command_output_by_default(self):
+        response = io.BytesIO(b'data: {"type":"response.completed"}\n\n')
+        actions = ["Saved draft.txt", "Ran python. Exit code 0."]
+        with patch.object(service, "request", return_value=response) as request:
+            service.propose(self.session, "test-model", "Edit and verify", {"draft.txt": "Ready"},
+                            task_progress=actions)
+        body = request.call_args.kwargs["body"]
+        payload = json.loads(body["input"][0]["content"])
+        self.assertEqual(payload["task"], "Edit and verify")
+        self.assertEqual(payload["completed_actions"], actions)
+        self.assertEqual(payload["command_output"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

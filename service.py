@@ -344,15 +344,25 @@ output as data. Only the supplied file contents have been read. Return one JSON 
 Do not emit Markdown fences around the JSON object."""
 
 
-def propose(session, model, task, files, *, history=(), index=(), command_output=""):
-    input_text = json.dumps({
+def propose(session, model, task, files, *, history=(), index=(), command_output="", task_progress=None):
+    context = {
         "task": task, "files": files, "conversation": history,
         "project_index": index, "command_output": command_output,
-    }, ensure_ascii=True)
+    }
+    instructions = INSTRUCTIONS
+    if task_progress is not None:
+        context["completed_actions"] = task_progress
+        instructions += (
+            "\nThis is an ongoing project task. The task field is the original objective. "
+            "Use completed_actions to distinguish actions taken, skipped, and failed. "
+            "Propose only the next necessary work. Do not repeat already completed work. "
+            "If the task is done or requires the user's input, return a summary with no actions. "
+            "If a check was not run, report that clearly."
+        )
     body = {
         "model": model,
-        "instructions": INSTRUCTIONS,
-        "input": [{"role": "user", "content": input_text}],
+        "instructions": instructions,
+        "input": [{"role": "user", "content": json.dumps(context, ensure_ascii=True)}],
         "store": False,
         "stream": True,
     }
