@@ -16,7 +16,7 @@ PROBE = (
 
 
 @contextmanager
-def setup_lock(path):
+def setup_lock(path, busy_message="Setup is already running. Wait for it to finish and try again."):
     # Operating-system locks release automatically if setup is interrupted.
     with path.open("a+b") as lock:
         if os.name == "nt":
@@ -29,14 +29,14 @@ def setup_lock(path):
             try:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError:
-                raise RuntimeError("Setup is already running. Wait for it to finish and try again.") from None
+                raise RuntimeError(busy_message) from None
         else:
             import fcntl
 
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                raise RuntimeError("Setup is already running. Wait for it to finish and try again.") from None
+                raise RuntimeError(busy_message) from None
         yield
 
 

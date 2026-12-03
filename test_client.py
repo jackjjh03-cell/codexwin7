@@ -22,6 +22,7 @@ import commands
 import desktop
 import project
 import service
+import workspace_state
 from conversations import GENERAL_CHAT, Conversations
 
 
@@ -128,6 +129,92 @@ class Workflows(unittest.TestCase):
             result = commands.run([sys.executable, "-c", "print(open('check.txt').read())"], folder)
             self.assertIn("Exit code 0", result)
             self.assertIn("command ran in project", result)
+
+    def test_stop_keeps_output_received_before_termination(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            stop, received = threading.Event(), threading.Event()
+            chunks, results = [], []
+
+            def output(part):
+                chunks.append(part)
+                received.set()
+
+            def run():
+                results.append(commands.run(
+                    [sys.executable, "-u", "-c", "import time; print('started'); time.sleep(30)"],
+                    Path(temporary), stop=stop, on_output=output,
+                ))
+
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(received.wait(5))
+            finally:
+                stop.set()
+                worker.join(6)
+            self.assertFalse(worker.is_alive())
+            self.assertIn("started", "".join(chunks))
+            self.assertTrue(results[0].startswith("Stopped by user"))
+
+    def test_search_finds_names_and_lines_in_eligible_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "Needle.jpg").write_bytes(b"binary")
+            (folder / "notes.txt").write_text("One\nNeedle below\n")
+            (folder / ".env").write_text("hidden needle")
+            (folder / "node_modules").mkdir()
+            (folder / "node_modules" / "needle.js").write_text("dependency")
+            self.assertEqual(project.search_project(folder, "needle"),
+                             [("Needle.jpg", None, ""), ("notes.txt", 2, "Needle below")])
+            self.assertEqual(project.search_project(folder, "needle", contents=False), [("Needle.jpg", None, "")])
+
+
+class ProjectRecovery(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.data = self.root / "local-state"
+        self.data.mkdir()
+        self.path = self.root / "draft.txt"
+        self.path.write_text("before")
+        self.db = Conversations(self.data)
+        self.thread = self.db.create("account", self.root, "Project recovery")
+        self.journal = workspace_state.Journal(self.db, self.data)
+
+    def test_completed_edit_remains_undoable_when_completion_record_is_interrupted(self):
+        snapshot = project.read_project(self.root, [self.path])["draft.txt"]
+        with patch.object(self.journal, "set_phase", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.journal.apply_edit(self.thread, "plan", self.root, "draft.txt", snapshot, "after")
+        self.assertEqual(self.path.read_text(), "after")
+        reopened = workspace_state.Journal(Conversations(self.data), self.data)
+        resolved, uncertain, undo = reopened.restore(self.thread, self.root, "plan")
+        self.assertEqual(resolved, {"draft.txt": "applied"})
+        self.assertEqual(uncertain, 0)
+        identifier, _, record = undo[0]
+        reopened.undo(self.thread, self.root, identifier, record)
+        self.assertEqual(self.path.read_text(), "before")
+        self.assertEqual(reopened.restore(self.thread, self.root, "plan"), ({"draft.txt": "undone"}, 0, []))
+
+    def test_interrupted_batch_does_not_move_unapplied_files(self):
+        other = self.root / "second.txt"
+        other.write_text("second")
+        output = json.dumps({"summary": "Batch", "moves": [
+            {"from": "draft.txt", "to": "sorted/draft.txt"},
+            {"from": "second.txt", "to": "sorted/second.txt"},
+        ]})
+        _, moves = project.parse_moves(output, self.root, [self.path.name, other.name])
+        with patch.object(self.journal, "set_phase", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.journal.apply_move(self.thread, "plan", "batch", self.root, self.path.name, moves[self.path.name])
+        self.assertTrue(other.exists())
+        resolved, uncertain, undo = self.journal.restore(self.thread, self.root, "plan")
+        self.assertEqual((resolved, uncertain), ({"draft.txt": "applied"}, 0))
+        self.assertEqual(len(undo), 1)
+        self.journal.undo(self.thread, self.root, undo[0][0], undo[0][2])
+        self.assertTrue(self.path.exists())
+        self.assertFalse((self.root / "sorted" / "second.txt").exists())
 
 
 class FileOrganization(unittest.TestCase):

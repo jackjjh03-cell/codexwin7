@@ -91,9 +91,13 @@ def relative_file(root, name):
 
 def project_index(root, *, organizing=False):
     """Collect project filenames without reading their contents."""
+    return sorted(name for _, name, _ in project_files(root, organizing=organizing, limit=INDEX_LIMIT))
+
+
+def project_files(root, *, organizing=False, limit=None):
     for parent in (*reversed(root.parents), root):
         inspect_path(parent, directory=True)
-    matches = []
+    matches = 0
     excluded = PRIVATE_SUFFIXES if organizing else SKIP_SUFFIXES
     directories = [root]
     scanned = 0
@@ -103,8 +107,8 @@ def project_index(root, *, organizing=False):
             with os.scandir(folder) as entries:
                 for entry in entries:
                     scanned += 1
-                    if scanned > 5000 or len(matches) >= INDEX_LIMIT:
-                        return sorted(matches)
+                    if scanned > 20_000 or (limit is not None and matches >= limit):
+                        return
                     if entry.name.startswith(".") or entry.name.lower() in SKIP_DIRECTORIES:
                         continue
                     info = entry.stat(follow_symlinks=False)
@@ -117,11 +121,46 @@ def project_index(root, *, organizing=False):
                         name = path.relative_to(root).as_posix()
                         if ((organizing or info.st_size <= FILE_LIMIT)
                                 and path.suffix.lower() not in excluded and len(name) <= 512):
-                            matches.append(name)
+                            matches += 1
+                            yield path, name, info.st_size
         except OSError:
             if folder == root:
                 raise
-    return sorted(matches)
+
+
+def search_project(root, query, *, contents=True, limit=80):
+    """Search local filenames and small UTF-8 files. Nothing leaves the PC."""
+    needle = query.strip().casefold()
+    if not needle:
+        raise ValueError("Enter a filename or text to search for.")
+    names, lines = [], []
+    remaining = 48 * 1024 * 1024
+    for path, name, size in project_files(root, organizing=True):
+        if needle in name.casefold() and len(names) < limit:
+            names.append((name, None, ""))
+        if len(names) == limit:
+            break
+        if (not contents or len(lines) >= limit or size > min(FILE_LIMIT, remaining)
+                or path.suffix.lower() in SKIP_SUFFIXES):
+            continue
+        try:
+            checked_path(root, path)
+            with path.open("rb") as source:
+                raw = source.read(min(FILE_LIMIT, remaining) + 1)
+            if len(raw) > min(FILE_LIMIT, remaining):
+                continue
+            remaining -= len(raw)
+            if b"\0" in raw:
+                continue
+            text = raw.decode("utf-8-sig")
+        except (OSError, ValueError):
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if needle in line.casefold():
+                lines.append((name, number, line.strip()[:240]))
+                if len(lines) == limit:
+                    break
+    return sorted(names) + sorted(lines)[:max(0, limit - len(names))]
 
 
 def move_signature(path):

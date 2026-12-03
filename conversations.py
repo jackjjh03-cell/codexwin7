@@ -41,6 +41,20 @@ class Conversations:
                     accessed REAL NOT NULL,
                     PRIMARY KEY (account, folder)
                 );
+                CREATE TABLE IF NOT EXISTS project_checkpoints (
+                    thread TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS project_operations (
+                    id INTEGER PRIMARY KEY,
+                    thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    plan TEXT NOT NULL,
+                    batch TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    UNIQUE (thread, plan, name)
+                );
             """)
 
     def connect(self):
@@ -125,6 +139,23 @@ class Conversations:
 
     def append(self, thread, *entries):
         with closing(self.connect()) as db, db:
+            db.executemany(
+                "INSERT INTO entries (thread, role, text) VALUES (?, ?, ?)",
+                ((thread, role, text) for role, text in entries),
+            )
+
+    def checkpoint(self, thread):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT payload FROM project_checkpoints WHERE thread = ?", (thread,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_checkpoint(self, thread, payload, entries=()):
+        with closing(self.connect()) as db, db:
+            if payload is None:
+                db.execute("DELETE FROM project_checkpoints WHERE thread = ?", (thread,))
+            else:
+                db.execute("INSERT OR REPLACE INTO project_checkpoints VALUES (?, ?)",
+                           (thread, json.dumps(payload, ensure_ascii=True)))
             db.executemany(
                 "INSERT INTO entries (thread, role, text) VALUES (?, ?, ?)",
                 ((thread, role, text) for role, text in entries),

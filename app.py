@@ -1,15 +1,18 @@
 """Windows 7-compatible Tk desktop interface."""
 
 import json
+import platform
 import queue
 import sqlite3
+import sys
 import threading
 import tkinter as tk
 import webbrowser
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
+from uuid import uuid4
 
 import chat_import
 import chat_files
@@ -17,6 +20,7 @@ import commands
 import desktop
 import project
 import service
+import workspace_state
 from conversations import GENERAL_CHAT, Conversations
 from settings import Settings
 
@@ -38,6 +42,7 @@ class App:
         self.window = window
         self.settings = Settings()
         self.conversations = Conversations(self.settings.directory)
+        self.journal = workspace_state.Journal(self.conversations, self.settings.directory)
         self.project_folder = None
         self.files = []
         self.snapshots = {}
@@ -46,8 +51,12 @@ class App:
         self.suggested = []
         self.suggested_command = None
         self.command_output = ""
-        self.last_save = None
-        self.last_moves = {}
+        self.undo_rows = []
+        self.plan_id = None
+        self.live_command = None
+        self.command_events = queue.Queue()
+        self.close_requested = False
+        self.search_results = {}
         self.threads = {}
         self.selected_thread = None
         self.recent_folders = []
@@ -78,7 +87,8 @@ class App:
         self.load_recent_projects()
         self.show_thread()
         self.update_controls()
-        self.window.after(70, self.poll)
+        self.poll_callback = self.window.after(70, self.poll)
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
 
     def build_window(self):
         window = self.window
@@ -197,6 +207,8 @@ class App:
         self.tools_menu.add_command(label="Open project in Explorer", command=self.open_in_explorer)
         self.tools_menu.add_command(label="Open a file or app...", command=self.open_local_item)
         self.tools_menu.add_command(label="Run a program as administrator...", command=self.request_administrator)
+        self.tools_menu.add_command(label="Search project...", command=self.open_project_search)
+        self.tools_menu.add_command(label="Check setup...", command=self.check_setup)
         self.model = ttk.Combobox(header, state="readonly", width=18)
         self.model.set("Choose a model")
         self.model.pack(side="right")
@@ -206,6 +218,8 @@ class App:
         ttk.Button(subheader, text="Chat", command=lambda: self.tabs.select(self.chat_tab)).pack(side="left")
         self.review_button = ttk.Button(subheader, text="Review", command=lambda: self.tabs.select(self.review))
         self.review_button.pack(side="left", padx=5)
+        self.output_button = ttk.Button(subheader, text="Output", command=lambda: self.tabs.select(self.terminal_tab))
+        self.output_button.pack(side="left")
         self.view_heading = tk.StringVar()
         ttk.Label(subheader, textvariable=self.view_heading, style="Muted.TLabel").pack(side="right")
         ttk.Separator(body).pack(fill="x", pady=(6, 8))
@@ -273,6 +287,8 @@ class App:
 
         self.terminal_tab = ttk.Frame(self.tabs, padding=2)
         self.tabs.add(self.terminal_tab, text="Command output")
+        self.stop_command_button = ttk.Button(self.terminal_tab, text="Stop command", command=self.stop_command)
+        self.stop_command_button.pack(anchor="w", pady=(0, 5))
         self.terminal = self.text_view(self.terminal_tab, height=7, fixed=True)
         self.terminal.pack(fill="both", expand=True)
         self.git_tab = ttk.Frame(self.tabs, padding=2)
@@ -290,6 +306,38 @@ class App:
             self.git_commands.append(button)
         self.git_output = self.text_view(self.git_tab, height=7, fixed=True)
         self.git_output.pack(fill="both", expand=True)
+        self.build_project_search()
+
+    def build_project_search(self):
+        self.project_search_tab = ttk.Frame(self.tabs, padding=2)
+        self.tabs.add(self.project_search_tab, text="Search project")
+        panel = ttk.Frame(self.project_search_tab)
+        panel.pack(fill="x", pady=(0, 7))
+        self.project_query = tk.StringVar()
+        self.project_search_entry = ttk.Entry(panel, textvariable=self.project_query)
+        self.project_search_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.search_contents = tk.BooleanVar(value=True)
+        ttk.Checkbutton(panel, text="File contents", variable=self.search_contents).pack(side="left")
+        self.project_search_button = ttk.Button(panel, text="Search", command=self.run_project_search)
+        self.project_search_button.pack(side="right")
+        self.project_search_entry.bind("<Return>", lambda event: self.project_search_button.invoke())
+        results = ttk.Frame(self.project_search_tab)
+        results.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(results, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        self.search_tree = ttk.Treeview(results, columns=("line", "text"), show="tree headings",
+                                        selectmode="extended", yscrollcommand=scroll.set)
+        self.search_tree.heading("#0", text="File")
+        self.search_tree.heading("line", text="Line")
+        self.search_tree.heading("text", text="Match")
+        self.search_tree.column("#0", width=180, minwidth=120)
+        self.search_tree.column("line", width=46, stretch=False)
+        self.search_tree.column("text", width=210, minwidth=85)
+        self.search_tree.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=self.search_tree.yview)
+        self.search_attach = ttk.Button(self.project_search_tab, text="Attach selected files", command=self.attach_search)
+        self.search_attach.pack(anchor="e", pady=(7, 0))
+        self.search_tree.bind("<<TreeviewSelect>>", lambda event: self.update_controls())
 
     def build_composer(self, body):
         self.composer = ttk.Frame(body)
@@ -313,12 +361,13 @@ class App:
         self.context_button = ttk.Menubutton(row, text="Context", takefocus=True)
         self.context_button.pack(side="left", padx=6)
         self.context_menu = self.popup_menu(self.context_button)
-        self.context_menu.add_checkbutton(label="Share project filenames", variable=self.share_index)
+        self.context_menu.add_checkbutton(label="Share project filenames", variable=self.share_index,
+                                          command=self.save_project)
         self.context_menu.add_checkbutton(label="Include command output in next message", variable=self.share_output)
         self.context_menu.add_checkbutton(label="Include imported messages in next message", variable=self.share_import)
         self.context_menu.add_separator()
         self.context_menu.add_command(label="View attached files...", command=self.show_attached_files)
-        self.context_menu.add_command(label="Clear attached files", command=self.clear_files)
+        self.context_menu.add_command(label="Clear attached files", command=self.clear_and_save_files)
         self.context_menu.add_separator()
         self.context_menu.add_checkbutton(label="Search the web", variable=self.search_web)
         self.submit = ttk.Button(row, text="Send", style="Accent.TButton", command=self.submit_edit)
@@ -376,6 +425,7 @@ class App:
     def view_changed(self, event=None):
         active = self.tabs.select()
         title = {str(self.review): "Review proposed changes", str(self.git_tab): "Project changes",
+                 str(self.project_search_tab): "Search project",
                  str(self.terminal_tab): "Command output"}.get(active, "")
         self.view_heading.set(title)
 
@@ -416,14 +466,14 @@ class App:
             (self.cancel, self.signing_in),
             (self.folder_button, not self.busy),
             (self.general_button, has_project and not self.busy),
-            (self.tools_button, desktop_ready or (has_project and not self.busy)),
+            (self.tools_button, not self.busy),
             (self.file_button, (has_project or signed_in) and not self.busy and not self.organize_mode),
             (self.context_button, chat_ready),
             (self.submit, chat_ready and self.task_run is None),
             (self.task_checkbox, ready and self.task_run is None),
             (self.apply, bool(self.edits or self.moves) and signed_in and not self.busy),
             (self.skip_edit, bool(self.edits or self.moves) and signed_in and not self.busy),
-            (self.undo, ready and bool(self.last_save or self.last_moves)),
+            (self.undo, ready and bool(self.undo_rows)),
             (self.new_thread_button, chat_ready),
             (self.chats_button, chat_ready),
             (self.thread_search, chat_ready),
@@ -432,6 +482,10 @@ class App:
             (self.run_command, ready and self.suggested_command is not None and not self.edits and not self.suggested),
             (self.skip_action_button, ready and (bool(self.suggested) or self.suggested_command is not None)),
             (self.welcome_button, not self.busy),
+            (self.output_button, self.live_command is not None or bool(self.command_output)),
+            (self.stop_command_button, self.live_command is not None and not self.live_command.is_set()),
+            (self.project_search_button, has_project and not self.busy),
+            (self.search_attach, ready and bool(self.search_tree.selection()) and not self.organize_mode),
         ]
         for widget, enabled in buttons:
             widget.state(["!disabled"] if enabled else ["disabled"])
@@ -447,6 +501,7 @@ class App:
         self.tools_menu.entryconfigure(4, state="normal" if desktop_ready and has_project else "disabled")
         for entry in (5, 6):
             self.tools_menu.entryconfigure(entry, state="normal" if desktop_ready else "disabled")
+        self.tools_menu.entryconfigure(7, state="normal" if has_project and not self.busy else "disabled")
         self.context_menu.entryconfigure(0, state="normal" if has_project else "disabled")
         self.context_menu.entryconfigure(1, state="normal" if self.command_output and not self.organize_mode else "disabled")
         self.context_menu.entryconfigure(2, state="normal" if self.imported_thread and not self.organize_mode else "disabled")
@@ -457,8 +512,9 @@ class App:
         self.skip_action_menu.entryconfigure(1, state="normal" if self.suggested_command is not None else "disabled")
         pending = len(self.edits) + len(self.moves) + bool(self.suggested) + bool(self.suggested_command)
         self.review_button.configure(text="Review ({})".format(pending) if pending else "Review")
-        self.review_button.state(["!disabled"] if pending or self.last_save or self.last_moves else ["disabled"])
-        self.undo.configure(text="Undo last move" if self.last_moves else "Undo last save")
+        self.review_button.state(["!disabled"] if pending or self.undo_rows else ["disabled"])
+        self.undo.configure(text="Undo last move" if self.undo_rows and "move" in self.undo_rows[0][2]
+                            else "Undo last save")
         if len(self.moves) > 1 and ready:
             self.review_moves_button.pack(side="left", padx=(0, 6))
         else:
@@ -553,6 +609,19 @@ class App:
         threading.Thread(target=run, daemon=True).start()
 
     def poll(self):
+        self.poll_callback = None
+        if self.live_command is not None:
+            chunks = []
+            while True:
+                try:
+                    chunks.append(self.command_events.get_nowait())
+                except queue.Empty:
+                    break
+            if chunks:
+                self.terminal.configure(state="normal")
+                self.terminal.insert("end", "".join(chunks))
+                self.terminal.see("end")
+                self.terminal.configure(state="disabled")
         try:
             finish, result, error = self.results.get_nowait()
         except queue.Empty:
@@ -561,6 +630,11 @@ class App:
             self.busy = self.signing_in = False
             try:
                 if error:
+                    if self.live_command is not None:
+                        self.live_command = None
+                        if self.task_run:
+                            self.task_run.paused = True
+                            self.save_project()
                     step_failed = self.task_run and self.task_run.requesting
                     if step_failed:
                         self.task_run.requesting = False
@@ -578,7 +652,26 @@ class App:
                 self.status.set("The operation could not finish. Close and reopen the client if it persists.")
             finally:
                 self.update_controls()
-        self.window.after(70, self.poll)
+        if self.close_requested and self.live_command is None:
+            self.close()
+        else:
+            self.poll_callback = self.window.after(70, self.poll)
+
+    def stop_command(self):
+        if self.live_command is not None:
+            self.live_command.set()
+            self.status.set("Stopping the command…")
+            self.update_controls()
+
+    def close(self):
+        if self.live_command is not None:
+            self.close_requested = True
+            self.stop_command()
+        else:
+            if self.poll_callback is not None:
+                self.window.after_cancel(self.poll_callback)
+                self.poll_callback = None
+            self.window.destroy()
 
     def login(self):
         account = self.accounts[self.account.get()]
@@ -644,6 +737,7 @@ class App:
         self.snapshots = {}
         self.edits = {}
         self.moves = {}
+        self.plan_id = None
         self.suggested = []
         self.suggested_command = None
         self.summary.set("Proposed edits will appear here")
@@ -651,6 +745,80 @@ class App:
 
     def active_thread(self):
         return self.selected_thread
+
+    def save_project(self, entries=()):
+        root, thread = self.project_folder, self.active_thread()
+        if not root or not thread:
+            return True
+        try:
+            data = None
+            if self.task_run or self.edits or self.moves or self.suggested or self.suggested_command:
+                data = {
+                    "task": asdict(self.task_run) if self.task_run else None,
+                    "plan": self.plan_id,
+                    "files": [path.relative_to(root).as_posix() for path in self.files],
+                    "discover": self.share_index.get(),
+                    "edits": [[name, workspace_state.pack_snapshot(root, self.snapshots[name]), text]
+                              for name, text in self.edits.items()],
+                    "moves": [[name, workspace_state.pack_move(root, move)] for name, move in self.moves.items()],
+                    "read": self.suggested,
+                    "command": self.suggested_command,
+                    "summary": self.summary.get(),
+                }
+            self.conversations.save_checkpoint(thread, data, entries)
+            return True
+        except (sqlite3.Error, ValueError) as error:
+            self.status.set("Could not save project progress. {}".format(error))
+            return False
+
+    def restore_project(self):
+        thread, root = self.active_thread(), self.project_folder
+        if not thread or not root:
+            return
+        try:
+            saved = self.conversations.checkpoint(thread)
+            plan = saved["plan"] if saved else None
+            resolved, uncertain, self.undo_rows = self.journal.restore(thread, root, plan)
+            if saved:
+                self.plan_id = plan
+                self.files = [workspace_state.local_path(root, name) for name in saved["files"]]
+                self.share_index.set(saved["discover"])
+                self.summary.set(saved["summary"])
+                self.suggested = saved["read"]
+                self.suggested_command = saved["command"]
+                if saved["task"]:
+                    self.task_run = ProjectTask(**saved["task"])
+                    self.task_run.requesting = False
+                    self.task_mode.set(True)
+                    self.organize_mode = self.task_run.organizing
+                    self.organization_thread = thread if self.organize_mode else None
+                    if self.task_run.model not in self.model_ids.values():
+                        self.task_run.model = self.model_ids.get(self.model.get(), self.task_run.model)
+                consumed = {name for name, phase in resolved.items() if phase in ("applied", "undone")}
+                pending = {}
+                for name, snapshot, text in saved["edits"]:
+                    if name not in consumed:
+                        self.snapshots[name] = workspace_state.unpack_snapshot(root, snapshot)
+                        self.edits[name] = text
+                    else:
+                        pending[name] = "Saved"
+                for name, move in saved["moves"]:
+                    if name not in consumed:
+                        self.moves[name] = workspace_state.unpack_move(root, move)
+                    else:
+                        pending[name] = "Moved"
+                if self.task_run:
+                    self.task_run.paused = not (self.edits or self.moves or self.suggested or self.suggested_command)
+                    for name, action in pending.items():
+                        if resolved[name] == "applied":
+                            self.task_run.actions.append("{} {} before reopening the conversation.".format(action, name))
+                self.refresh_review()
+                self.save_project()
+                self.status.set("Project progress restored. Review pending actions or continue the task.")
+            if uncertain:
+                self.status.set("An interrupted action needs review. Check the affected files before continuing.")
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, sqlite3.Error) as error:
+            self.status.set("Could not restore project progress. {}".format(error))
 
     def conversation_scope(self):
         return self.project_folder if self.project_folder is not None else GENERAL_CHAT
@@ -697,14 +865,14 @@ class App:
         self.reset_review()
         self.prompt.delete("1.0", "end")
         self.command_output = ""
-        self.last_save = None
-        self.last_moves = {}
+        self.undo_rows = []
         self.share_output.set(False)
         self.share_import.set(False)
+        self.files = []
         if not self.project_folder:
-            self.files = []
             self.search_web.set(False)
         self.imported_thread = self.conversations.is_imported(self.selected_thread)
+        self.restore_project()
         self.set_text(self.terminal, "")
         self.show_thread()
         self.tabs.select(self.chat_tab)
@@ -790,9 +958,10 @@ class App:
     def delete_thread(self):
         if messagebox.askyesno("Delete conversation", "Delete this conversation from this PC?", parent=self.window):
             try:
-                self.conversations.delete(self.active_thread())
+                with self.journal.locked():
+                    self.conversations.delete(self.active_thread())
                 self.load_threads()
-            except sqlite3.Error as error:
+            except (sqlite3.Error, RuntimeError) as error:
                 self.status.set(str(error))
 
     def rename_thread(self):
@@ -915,6 +1084,7 @@ class App:
             if self.session:
                 self.conversations.remember_project(self.session.account.client_id, folder)
             self.project_folder = folder
+            self.show_search_results([])
             self.organize_mode = False
             self.search_web.set(False)
             self.set_text(self.git_output, "")
@@ -924,7 +1094,8 @@ class App:
             self.thread_query.set("")
             self.load_recent_projects()
             self.load_threads()
-            self.status.set("Choose files, share filenames for discovery, or start with a question.")
+            if not (self.task_run or self.edits or self.moves or self.suggested or self.suggested_command):
+                self.status.set("Choose files, share filenames for discovery, or start with a question.")
             self.update_controls()
         except sqlite3.Error as error:
             self.status.set(str(error))
@@ -932,6 +1103,36 @@ class App:
     def clear_files(self):
         self.files = []
         self.update_controls()
+
+    def clear_and_save_files(self):
+        self.clear_files()
+        self.save_project()
+
+    def check_setup(self):
+        python_version = ".".join(str(part) for part in sys.version_info[:3])
+        tk_version = self.window.tk.call("info", "patchlevel")
+        account_status = "Signed in" if self.session else "Signed out"
+        folder = self.project_folder
+
+        def check():
+            try:
+                service.get_json(service.ISSUER + "/.well-known/openid-configuration")
+                connection = "Reached OpenAI over HTTPS"
+            except service.ServiceError as error:
+                connection = str(error)
+            return "\n".join((
+                platform.system() + " " + platform.release(),
+                "Python {} · Tk {}".format(python_version, tk_version),
+                "ChatGPT account · " + account_status,
+                "Project folder · " + (str(folder) if folder else "None selected"),
+                "Connection · " + connection,
+            ))
+
+        def show(result):
+            self.status.set("Setup check finished.")
+            messagebox.showinfo("Setup check", result, parent=self.window)
+
+        self.work("Checking Python, Tk, and the OpenAI connection…", check, show)
 
     def begin_organizing(self):
         self.new_thread()
@@ -985,6 +1186,46 @@ class App:
         self.tabs.select(self.git_tab)
         self.git_commands[0].invoke()
 
+    def open_project_search(self):
+        self.tabs.select(self.project_search_tab)
+        self.project_search_entry.focus_set()
+
+    def run_project_search(self):
+        folder = self.project_folder
+        query, contents = self.project_query.get(), self.search_contents.get()
+
+        def show(results):
+            self.show_search_results(results)
+            self.status.set("{} local matches.".format(len(results)))
+
+        self.work("Searching project files on this PC…",
+                  lambda: project.search_project(folder, query, contents=contents), show)
+
+    def show_search_results(self, results):
+        existing = self.search_tree.get_children()
+        if existing:
+            self.search_tree.delete(*existing)
+        self.search_results.clear()
+        for name, line, snippet in results:
+            identifier = self.search_tree.insert("", "end", text=name, values=(line or "", snippet))
+            self.search_results[identifier] = name
+
+    def attach_search(self):
+        root = self.project_folder
+        try:
+            found = [project.relative_file(root, self.search_results[item]) for item in self.search_tree.selection()]
+            selected = list(dict.fromkeys(self.files + found))
+            project.read_project(root, selected)
+        except (ValueError, OSError) as error:
+            self.status.set(str(error))
+            return
+        self.files = selected
+        if self.save_project():
+            self.status.set("{} file(s) attached. Send a message to share them with ChatGPT.".format(len(selected)))
+        self.tabs.select(self.chat_tab)
+        self.prompt.focus_set()
+        self.update_controls()
+
     def read_git(self, arguments):
         folder = self.project_folder
         try:
@@ -1020,6 +1261,8 @@ class App:
             self.status.set(str(error))
             return
         self.files = selected
+        if self.project_folder and not self.save_project():
+            return
         self.status.set("{} file(s) attached.".format(len(selected)))
         self.update_controls()
         self.tabs.select(self.chat_tab)
@@ -1142,16 +1385,10 @@ class App:
                 return
             snapshots, summary, edits, suggested, command, moves = response
             messages = [("You", objective)] if new_message else []
-            try:
-                self.conversations.append(thread, *messages, ("Assistant", summary))
-            except sqlite3.Error:
-                if task:
-                    task.requesting = False
-                    task.paused = True
-                self.show_thread()
-                raise
+            messages.append(("Assistant", summary))
             self.snapshots, self.edits, self.suggested, self.suggested_command = snapshots, edits, suggested, command
             self.moves = moves
+            self.plan_id = uuid4().hex
             if task:
                 task.requesting = False
                 task.started = True
@@ -1160,17 +1397,26 @@ class App:
                 self.prompt.delete("1.0", "end")
             self.share_output.set(False)
             self.share_import.set(False)
-            self.show_thread()
             self.refresh_review()
             actionable = self.edits or self.moves or self.suggested or self.suggested_command
             if task and not actionable:
                 self.task_run = None
+            saved = self.save_project(messages)
+            self.show_thread()
+            if not saved:
+                return
             if actionable:
                 self.status.set("Open Review to approve the next action." if task else "Open Review to see the proposal.")
             else:
                 self.status.set("Project task summary is in the chat." if task else "Response received.")
 
         self.reset_review()
+        if not self.save_project():
+            if task:
+                task.requesting = False
+                task.paused = True
+            self.update_controls()
+            return
         self.pending_prompt = objective if new_message else ""
         self.tabs.select(self.chat_tab)
         self.show_thread()
@@ -1179,10 +1425,10 @@ class App:
 
     def continue_task(self, action=None):
         task = self.task_run
-        if not task:
-            return
-        if action:
+        if task and action:
             task.actions.append(action)
+        if not self.save_project() or not task or self.close_requested:
+            return
         if self.edits or self.moves or self.suggested or self.suggested_command or task.paused or self.busy:
             return
         self.request_step(task.objective, task.model, new_message=not task.started)
@@ -1199,6 +1445,9 @@ class App:
         self.task_run = None
         self.pending_prompt = ""
         self.show_thread()
+        if not self.save_project():
+            self.update_controls()
+            return
         if self.busy:
             state = "The pending response will be ignored." if requesting else "The approved local action can finish."
             self.status.set("Project task stopped. " + state)
@@ -1232,6 +1481,8 @@ class App:
             self.update_controls()
             self.continue_task("Approved reading " + ", ".join(names))
             return
+        if not self.save_project():
+            return
         self.status.set("Requested files added. Send the request to share them.")
         self.update_controls()
         self.tabs.select(self.chat_tab)
@@ -1256,12 +1507,26 @@ class App:
             parent=self.window,
         ):
             return
+        approved = self.suggested_command
         self.suggested_command = None
+        if self.task_run:
+            self.task_run.actions.append("Approved {}. No exit status was recorded yet.".format(Path(argv[0]).name))
+        if not self.save_project():
+            self.suggested_command = approved
+            if self.task_run:
+                self.task_run.actions.pop()
+            return
         self.command_output = ""
         self.share_output.set(False)
         self.set_text(self.terminal, formatted + "\n\nRunning…")
+        self.tabs.select(self.terminal_tab)
+        stop = threading.Event()
+        events = queue.Queue()
+        self.command_events = events
+        self.live_command = stop
 
         def complete(result):
+            self.live_command = None
             self.command_output = formatted + "\n\n" + result
             self.set_text(self.terminal, self.command_output)
             self.tabs.select(self.terminal_tab)
@@ -1275,7 +1540,9 @@ class App:
                 self.status.set("Check the output. Use Context to share it, then select Continue task.")
             self.continue_task(action)
 
-        self.work("Running approved command…", lambda: commands.run(argv, folder), complete)
+        self.work("Running approved command…", lambda: commands.run(
+            argv, folder, stop=stop, on_output=events.put, timeout=None,
+        ), complete)
 
     def skip_requested_files(self):
         names = ", ".join(self.suggested)
@@ -1326,12 +1593,14 @@ class App:
             self.apply_file_moves({name: self.moves[name]})
             return
         try:
-            project.apply_edit(self.project_folder, self.snapshots[name], self.edits[name])
-        except (ValueError, OSError) as error:
+            self.journal.apply_edit(
+                self.active_thread(), self.plan_id, self.project_folder, name, self.snapshots[name], self.edits[name],
+            )
+        except (ValueError, OSError, sqlite3.Error, RuntimeError) as error:
             self.status.set(str(error))
             return
-        self.last_save = (name, self.snapshots[name], self.edits.pop(name))
-        self.last_moves = {}
+        self.edits.pop(name)
+        self.undo_rows = self.journal.latest_undo(self.active_thread())
         self.refresh_review()
         self.tabs.select(self.review)
         self.status.set("Saved " + name)
@@ -1359,27 +1628,27 @@ class App:
         self.continue_task("Skipped the proposed edit to " + name)
 
     def undo_save(self):
-        if self.last_moves:
-            self.undo_file_moves()
+        changes = {name: (identifier, record) for identifier, name, record in self.undo_rows}
+        if not messagebox.askyesno(
+            "Undo project changes", "Restore the previous state of {} file(s)?".format(len(changes)),
+            parent=self.window,
+        ):
             return
-        name, original, content = self.last_save
-        if not messagebox.askyesno("Undo last save", "Undo the last save to {}?".format(name), parent=self.window):
-            return
-        try:
-            project.undo_edit(self.project_folder, original, content)
-        except (ValueError, OSError) as error:
-            self.status.set(str(error))
-            return
-        self.last_save = None
-        if original.raw is None:
-            self.files = [path for path in self.files if path != original.path]
-        self.status.set("Undid the save to " + name)
-        self.update_controls()
-        try:
-            self.conversations.append(self.active_thread(), ("Local action", "Undid save to " + name))
-            self.show_thread()
-        except sqlite3.Error:
-            self.status.set("Undid the save to " + name + ". Could not update conversation history.")
+        root, thread = self.project_folder, self.active_thread()
+
+        def run():
+            return self.run_moves(changes, lambda item: self.journal.undo(thread, root, *item))
+
+        def complete(result):
+            restored, failures = result
+            self.files = [path for path in self.files if path.is_file()]
+            self.undo_rows = self.journal.latest_undo(thread)
+            changed = self.report_moves("Restored", restored, failures)
+            if restored and self.task_run:
+                self.task_run.actions.append(changed)
+            self.save_project()
+
+        self.work("Restoring files on this PC…", run, complete)
 
     def describe_move(self, move):
         root = self.project_folder
@@ -1416,16 +1685,16 @@ class App:
         dialog.grab_set()
 
     def apply_file_moves(self, moves):
-        root = self.project_folder
+        root, thread, plan, batch = self.project_folder, self.active_thread(), self.plan_id, uuid4().hex
 
         def run():
-            return self.run_moves(moves, lambda move: project.apply_move(root, move))
+            items = {name: (name, move) for name, move in moves.items()}
+            return self.run_moves(items, lambda item: self.journal.apply_move(thread, plan, batch, root, *item))
 
         def complete(result):
             completed, failures = result
             if completed:
-                self.last_moves = completed
-                self.last_save = None
+                self.undo_rows = self.journal.latest_undo(thread)
                 for name in completed:
                     self.moves.pop(name)
                 self.refresh_review()
@@ -1435,35 +1704,13 @@ class App:
 
         self.work("Moving approved files on this PC…", run, complete)
 
-    def undo_file_moves(self):
-        if not messagebox.askyesno(
-            "Undo file moves", "Restore {} file(s) to their original locations?".format(len(self.last_moves)),
-            parent=self.window,
-        ):
-            return
-        root = self.project_folder
-        receipts = dict(reversed(tuple(self.last_moves.items())))
-
-        def run():
-            return self.run_moves(receipts, lambda receipt: project.undo_move(root, receipt))
-
-        def complete(result):
-            restored, failures = result
-            for name in restored:
-                self.last_moves.pop(name)
-            changed = self.report_moves("Restored", restored, failures)
-            if restored and self.task_run:
-                self.task_run.actions.append(changed)
-
-        self.work("Restoring files on this PC…", run, complete)
-
     @staticmethod
     def run_moves(items, operation):
         completed, failures = {}, []
         for name, item in items.items():
             try:
                 completed[name] = operation(item)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, sqlite3.Error, RuntimeError) as error:
                 failures.append("{} • {}".format(name, error))
         return completed, failures
 

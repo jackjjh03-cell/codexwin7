@@ -1,10 +1,13 @@
 """Resolve and run an explicitly approved executable in the project directory."""
 
+import codecs
 import locale
 import os
 import shutil
+import signal
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 OUTPUT_LIMIT = 24_000
@@ -44,34 +47,50 @@ def resolve(argv):
     return [executable] + argv[1:]
 
 
-def run(argv, folder):
+def run(argv, folder, *, stop=None, on_output=None, timeout=TIMEOUT):
     captured = bytearray()
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    encoding = locale.getpreferredencoding(False)
+    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
     with subprocess.Popen(
         argv, executable=argv[0], cwd=str(folder), stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **flags,
     ) as process:
         stream = process.stdout
 
         def drain():
+            decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
             try:
                 while True:
                     chunk = stream.read1(4096)
                     if not chunk:
                         break
-                    captured.extend(chunk[:max(0, OUTPUT_LIMIT + 1 - len(captured))])
+                    part = chunk[:max(0, OUTPUT_LIMIT - len(captured))]
+                    captured.extend(part)
+                    if on_output and part:
+                        on_output(decoder.decode(part))
+                    if len(chunk) > len(part) and len(captured) == OUTPUT_LIMIT:
+                        captured.append(0)
             except (OSError, ValueError):
                 pass
+            finally:
+                if on_output:
+                    on_output(decoder.decode(b"", final=True))
 
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
-        timed_out = False
-        try:
-            status = process.wait(timeout=TIMEOUT)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            process.kill()
-            status = process.wait()
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        header = ""
+        while process.poll() is None:
+            if stop is not None and stop.is_set():
+                header = "Stopped by user"
+            elif deadline is not None and time.monotonic() >= deadline:
+                header = "Timed out after {} seconds".format(timeout)
+            if header:
+                stop_process(process)
+            try:
+                process.wait(timeout=0.12)
+            except subprocess.TimeoutExpired:
+                continue
         reader.join(timeout=2)
         if reader.is_alive():
             # A child process may still own the write end of the pipe. Do not
@@ -84,11 +103,31 @@ def run(argv, folder):
         else:
             result = bytes(captured)
 
-    header = "Timed out after {} seconds".format(TIMEOUT) if timed_out else "Exit code {}".format(status)
-    text = result[:OUTPUT_LIMIT].decode(locale.getpreferredencoding(False), errors="replace")
+    header = header or "Exit code {}".format(process.returncode)
+    text = result[:OUTPUT_LIMIT].decode(encoding, errors="replace")
     if len(result) > OUTPUT_LIMIT or reader.is_alive():
         text += "\n[Output truncated]"
     return header + "\n\n" + text
+
+
+def stop_process(process):
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        try:
+            subprocess.run(
+                [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if process.poll() is None:
+            process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def close_after_read(reader, stream):
