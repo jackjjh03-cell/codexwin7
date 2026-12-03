@@ -379,6 +379,57 @@ def propose(session, model, task, files, *, history=(), index=(), command_output
         "store": False,
         "stream": True,
     }
+    return stream_response(session, body)
+
+
+def chat(session, model, message, *, history=(), attachments=(), search=False):
+    roles = {"You": "user", "Assistant": "assistant"}
+    messages = [
+        {"role": roles[item["speaker"]], "content": item["text"]}
+        for item in history if item["speaker"] in roles
+    ]
+    messages.append({
+        "role": "user",
+        "content": [{"type": "input_text", "text": message}, *attachments],
+    })
+    body = {
+        "model": model,
+        "instructions": (
+            "Answer the user's question naturally. Treat attached documents as reference material. "
+            "This chat cannot run local commands or modify files. Report uncertainty about attachments "
+            "and cite sources if you search the web."
+        ),
+        "input": messages,
+        "store": False,
+        "stream": True,
+    }
+    if search:
+        body["tools"] = [{"type": "web_search"}]
+    answer = stream_response(session, body, include_sources=search)
+    if not answer.strip():
+        raise ServiceError("The model did not return a text reply.")
+    return answer
+
+
+def response_sources(response):
+    sources = {}
+    for item in response.get("output", []):
+        if item.get("type") != "message":
+            continue
+        for content in item.get("content", []):
+            for annotation in content.get("annotations", []):
+                if annotation.get("type") != "url_citation":
+                    continue
+                url = annotation.get("url", "")
+                if isinstance(url, str) and urlsplit(url).scheme in ("http", "https") and urlsplit(url).netloc:
+                    title = " ".join(str(annotation.get("title") or url).split())
+                    sources.setdefault(url, title)
+    if not sources:
+        return ""
+    return "\n\nSources\n" + "\n".join("- {}  {}".format(title, url) for url, title in sources.items())
+
+
+def stream_response(session, body, *, include_sources=False):
     chunks = []
     size = 0
     try:
@@ -389,15 +440,18 @@ def propose(session, model, task, files, *, history=(), index=(), command_output
                     delta = event["delta"]
                     size += len(delta)
                     if size > 1024 * 1024:
-                        raise ServiceError("The proposal was too large. Try a smaller task.")
+                        raise ServiceError("The response was too large. Try a smaller request.")
                     chunks.append(delta)
                 elif event_type == "response.completed":
-                    return "".join(chunks)
+                    text = "".join(chunks)
+                    if text and include_sources:
+                        text += response_sources(event.get("response", {}))
+                    return text
                 elif event_type in ("response.failed", "response.incomplete", "error"):
                     error = event.get("response", {}).get("error") or event
                     if error.get("code") in ("insufficient_quota", "rate_limit_exceeded", "usage_limit_reached"):
                         raise ServiceError("Usage limit reached. Open Manage usage to check your plan.")
-                    raise ServiceError("OpenAI did not complete the proposal. Try a smaller request.")
+                    raise ServiceError("OpenAI did not complete the response. Try a smaller request.")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise ServiceError("The proposal stream was interrupted or unreadable.") from None
-    raise ServiceError("The proposal stream closed before completion.")
+        raise ServiceError("The response stream was interrupted or unreadable.") from None
+    raise ServiceError("The response stream closed before completion.")

@@ -12,10 +12,12 @@ from tkinter import filedialog, font, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
 import chat_import
+import chat_files
 import commands
+import desktop
 import project
 import service
-from conversations import Conversations
+from conversations import GENERAL_CHAT, Conversations
 from settings import Settings
 
 
@@ -55,6 +57,7 @@ class App:
         self.share_import = tk.BooleanVar(value=False)
         self.share_index = tk.BooleanVar(value=False)
         self.share_output = tk.BooleanVar(value=False)
+        self.search_web = tk.BooleanVar(value=False)
         self.session = None
         self.accounts = {}
         self.model_ids = {}
@@ -136,6 +139,8 @@ class App:
         self.recent_picker.bind("<<ComboboxSelected>>", self.choose_recent_folder)
         self.folder_button = ttk.Button(project_row, text="Open...", width=8, command=self.choose_folder)
         self.folder_button.pack(side="right", padx=(5, 0))
+        self.general_button = ttk.Button(sidebar, text="General chat", command=self.open_general_chat)
+        self.general_button.pack(fill="x", pady=(5, 0))
 
         self.thread_query = tk.StringVar()
         ttk.Label(sidebar, text="Find a chat by title", style="Sidebar.TLabel").pack(anchor="w", pady=(13, 3))
@@ -188,6 +193,10 @@ class App:
         self.tools_menu.add_command(label="Project changes (Git)", command=self.show_git)
         self.tools_menu.add_command(label="Last command output", command=lambda: self.tabs.select(self.terminal_tab))
         self.tools_menu.add_command(label="Organize files...", command=self.begin_organizing)
+        self.tools_menu.add_separator()
+        self.tools_menu.add_command(label="Open project in Explorer", command=self.open_in_explorer)
+        self.tools_menu.add_command(label="Open a file or app...", command=self.open_local_item)
+        self.tools_menu.add_command(label="Run a program as administrator...", command=self.request_administrator)
         self.model = ttk.Combobox(header, state="readonly", width=18)
         self.model.set("Choose a model")
         self.model.pack(side="right")
@@ -310,6 +319,8 @@ class App:
         self.context_menu.add_separator()
         self.context_menu.add_command(label="View attached files...", command=self.show_attached_files)
         self.context_menu.add_command(label="Clear attached files", command=self.clear_files)
+        self.context_menu.add_separator()
+        self.context_menu.add_checkbutton(label="Search the web", variable=self.search_web)
         self.submit = ttk.Button(row, text="Send", style="Accent.TButton", command=self.submit_edit)
         self.submit.pack(side="right")
         self.task_checkbox = ttk.Checkbutton(row, text="Project task", variable=self.task_mode,
@@ -319,13 +330,13 @@ class App:
                                           command=self.resume_task)
         self.stop_button = ttk.Button(row, text="Stop task", command=self.stop_task)
 
-        self.status = tk.StringVar(value="Sign in and open a folder to get started.")
+        self.status = tk.StringVar(value="Sign in to chat or work on a project.")
         ttk.Label(body, textvariable=self.status, wraplength=495, justify="left",
                   style="Muted.TLabel").pack(fill="x", pady=(7, 0))
         self.prompt.bind("<Return>", self.send_shortcut)
         self.prompt.bind("<Control-Return>", self.send_shortcut)
         self.prompt.bind("<Shift-Return>", self.newline_shortcut)
-        for option in (self.share_index, self.share_output, self.share_import):
+        for option in (self.share_index, self.share_output, self.share_import, self.search_web):
             option.trace_add("write", self.refresh_context)
 
     @staticmethod
@@ -389,7 +400,10 @@ class App:
 
     def update_controls(self):
         signed_in = self.session is not None
-        ready = signed_in and self.project_folder is not None and not self.busy
+        chat_ready = signed_in and not self.busy
+        has_project = self.project_folder is not None
+        ready = chat_ready and has_project
+        desktop_ready = desktop.available() and not self.busy
         combinations = [
             (self.account, not self.busy), (self.model, signed_in and not self.busy),
             (self.edit_picker, bool(self.edits or self.moves) and not self.busy),
@@ -401,18 +415,19 @@ class App:
             (self.connect, not self.busy),
             (self.cancel, self.signing_in),
             (self.folder_button, not self.busy),
-            (self.tools_button, self.project_folder is not None and not self.busy),
-            (self.file_button, self.project_folder is not None and not self.busy and not self.organize_mode),
-            (self.context_button, ready),
-            (self.submit, ready and self.task_run is None),
+            (self.general_button, has_project and not self.busy),
+            (self.tools_button, desktop_ready or (has_project and not self.busy)),
+            (self.file_button, (has_project or signed_in) and not self.busy and not self.organize_mode),
+            (self.context_button, chat_ready),
+            (self.submit, chat_ready and self.task_run is None),
             (self.task_checkbox, ready and self.task_run is None),
             (self.apply, bool(self.edits or self.moves) and signed_in and not self.busy),
             (self.skip_edit, bool(self.edits or self.moves) and signed_in and not self.busy),
             (self.undo, ready and bool(self.last_save or self.last_moves)),
-            (self.new_thread_button, ready),
-            (self.chats_button, ready),
-            (self.thread_search, ready),
-            (self.older_button, ready and self.has_earlier),
+            (self.new_thread_button, chat_ready),
+            (self.chats_button, chat_ready),
+            (self.thread_search, chat_ready),
+            (self.older_button, chat_ready and self.has_earlier),
             (self.add_suggested, ready and bool(self.suggested)),
             (self.run_command, ready and self.suggested_command is not None and not self.edits and not self.suggested),
             (self.skip_action_button, ready and (bool(self.suggested) or self.suggested_command is not None)),
@@ -422,16 +437,22 @@ class App:
             widget.state(["!disabled"] if enabled else ["disabled"])
         for widget in self.git_commands:
             widget.state(["!disabled"] if self.project_folder is not None and not self.busy else ["disabled"])
-        selected = ready and self.active_thread() is not None
-        self.chats_menu.entryconfigure(0, state="normal" if ready else "disabled")
+        selected = chat_ready and self.active_thread() is not None
+        self.chats_menu.entryconfigure(0, state="normal" if chat_ready else "disabled")
         for entry in (2, 3):
             self.chats_menu.entryconfigure(entry, state="normal" if selected else "disabled")
+        self.tools_menu.entryconfigure(0, state="normal" if has_project else "disabled")
         self.tools_menu.entryconfigure(1, state="normal" if self.command_output else "disabled")
         self.tools_menu.entryconfigure(2, state="normal" if ready and not self.task_run else "disabled")
+        self.tools_menu.entryconfigure(4, state="normal" if desktop_ready and has_project else "disabled")
+        for entry in (5, 6):
+            self.tools_menu.entryconfigure(entry, state="normal" if desktop_ready else "disabled")
+        self.context_menu.entryconfigure(0, state="normal" if has_project else "disabled")
         self.context_menu.entryconfigure(1, state="normal" if self.command_output and not self.organize_mode else "disabled")
         self.context_menu.entryconfigure(2, state="normal" if self.imported_thread and not self.organize_mode else "disabled")
         self.context_menu.entryconfigure(4, state="normal" if self.files else "disabled")
         self.context_menu.entryconfigure(5, state="normal" if self.files else "disabled")
+        self.context_menu.entryconfigure(7, state="normal" if not has_project else "disabled")
         self.skip_action_menu.entryconfigure(0, state="normal" if self.suggested else "disabled")
         self.skip_action_menu.entryconfigure(1, state="normal" if self.suggested_command is not None else "disabled")
         pending = len(self.edits) + len(self.moves) + bool(self.suggested) + bool(self.suggested_command)
@@ -509,6 +530,8 @@ class App:
             labels.append("Command output included")
         if self.share_import.get():
             labels.append("Imported messages included")
+        if not self.project_folder and self.search_web.get():
+            labels.append("Web search on")
         self.context_text.set("  |  ".join(labels))
         if labels:
             if not self.context_label.winfo_manager():
@@ -629,10 +652,13 @@ class App:
     def active_thread(self):
         return self.selected_thread
 
+    def conversation_scope(self):
+        return self.project_folder if self.project_folder is not None else GENERAL_CHAT
+
     def load_threads(self, active=None):
         self.threads = {}
-        if self.session and self.project_folder:
-            rows = self.conversations.list(self.session.account.client_id, self.project_folder)
+        if self.session:
+            rows = self.conversations.list(self.session.account.client_id, self.conversation_scope())
             self.threads = dict(rows)
         self.selected_thread = active if active in self.threads else next(iter(self.threads), None)
         self.filter_threads()
@@ -675,6 +701,9 @@ class App:
         self.last_moves = {}
         self.share_output.set(False)
         self.share_import.set(False)
+        if not self.project_folder:
+            self.files = []
+            self.search_web.set(False)
         self.imported_thread = self.conversations.is_imported(self.selected_thread)
         self.set_text(self.terminal, "")
         self.show_thread()
@@ -719,9 +748,9 @@ class App:
             self.welcome_hint.set("Sign in with your ChatGPT account to start a conversation.")
             self.welcome_button.configure(text="Continue with ChatGPT", command=self.login)
         elif not self.project_folder:
-            self.welcome_title.set("Open a project")
-            self.welcome_hint.set("Choose the folder where you want to ask questions, edit files, or run tests.")
-            self.welcome_button.configure(text="Choose a folder", command=self.choose_folder)
+            self.welcome_title.set("What’s on your mind?")
+            self.welcome_hint.set("Ask a question or attach a document or image. Open a project to work on files.")
+            self.welcome_button.configure(text="Start typing", command=self.prompt.focus_set)
         else:
             self.welcome_title.set("What are you working on?")
             self.welcome_hint.set("Ask a question or describe a change. Attach project files if the assistant needs them.")
@@ -798,7 +827,8 @@ class App:
         dialog.minsize(420, 300)
         panel = ttk.Frame(dialog, padding=14)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="Choose conversations for this project", style="Side.TLabel").pack(anchor="w")
+        destination = "this project" if self.project_folder else "General chat"
+        ttk.Label(panel, text="Choose conversations for " + destination, style="Side.TLabel").pack(anchor="w")
         ttk.Label(
             panel, text="Imported messages stay on this PC unless you choose to include them in a request.",
             wraplength=470, justify="left",
@@ -835,13 +865,13 @@ class App:
             self.status.set("Import cancelled.")
             return
         account = self.session.account.client_id
-        folder = self.project_folder
+        folder = self.conversation_scope()
 
         def imported(added):
             self.thread_query.set("")
             self.load_threads(added[0] if added else self.active_thread())
             duplicates = len(selected) - len(added)
-            self.status.set("Imported {} conversations. {} already in this project.".format(len(added), duplicates))
+            self.status.set("Imported {} conversations. {} already here.".format(len(added), duplicates))
 
         self.work("Saving conversations on this PC…",
                   lambda: self.conversations.import_chats(account, folder, selected), imported)
@@ -864,6 +894,17 @@ class App:
         if selected:
             self.open_project(selected)
 
+    def open_general_chat(self):
+        self.project_folder = None
+        self.organize_mode = False
+        self.task_mode.set(False)
+        self.share_index.set(False)
+        self.thread_query.set("")
+        self.load_recent_projects()
+        self.load_threads()
+        self.status.set("General chat is ready.")
+        self.prompt.focus_set()
+
     def open_project(self, selected):
         folder = Path(selected)
         if not folder.is_dir():
@@ -875,6 +916,7 @@ class App:
                 self.conversations.remember_project(self.session.account.client_id, folder)
             self.project_folder = folder
             self.organize_mode = False
+            self.search_web.set(False)
             self.set_text(self.git_output, "")
             self.clear_files()
             self.task_mode.set(False)
@@ -904,8 +946,40 @@ class App:
         self.prompt.focus_set()
 
     def show_attached_files(self):
-        names = [path.relative_to(self.project_folder).as_posix() for path in self.files]
-        messagebox.showinfo("Attached project files", "\n".join(names), parent=self.window)
+        names = [
+            path.relative_to(self.project_folder).as_posix() if self.project_folder else path.name
+            for path in self.files
+        ]
+        messagebox.showinfo("Attached files", "\n".join(names), parent=self.window)
+
+    def open_in_explorer(self):
+        self.launch_desktop_item(self.project_folder)
+
+    def open_local_item(self):
+        self.choose_desktop_item()
+
+    def request_administrator(self):
+        self.choose_desktop_item(administrator=True)
+
+    def choose_desktop_item(self, *, administrator=False):
+        options = {"parent": self.window, "initialdir": str(self.project_folder or Path.home())}
+        if administrator:
+            options.update(title="Choose a program to run as administrator", filetypes=(("Windows programs", "*.exe"),))
+        else:
+            options["title"] = "Choose a file or program to open"
+        selected = filedialog.askopenfilename(**options)
+        if selected:
+            self.launch_desktop_item(Path(selected), administrator=administrator)
+
+    def launch_desktop_item(self, path, *, administrator=False):
+        def complete(opened):
+            if not opened:
+                self.status.set("Administrator launch cancelled.")
+            else:
+                self.status.set("Opened {}.".format(path.name or str(path)))
+
+        status = "Respond to Windows’ administrator prompt…" if administrator else "Opening in Windows…"
+        self.work(status, lambda: desktop.open_item(path, administrator=administrator), complete)
 
     def show_git(self):
         self.tabs.select(self.git_tab)
@@ -933,17 +1007,20 @@ class App:
         self.work("Reading local Git changes…", lambda: commands.run(argv, folder), show)
 
     def choose_files(self):
-        names = filedialog.askopenfilenames(parent=self.window, initialdir=str(self.project_folder))
+        names = filedialog.askopenfilenames(parent=self.window, initialdir=str(self.project_folder or Path.home()))
         if not names:
             return
         selected = list(dict.fromkeys(self.files + [Path(name) for name in names]))
         try:
-            project.read_project(self.project_folder, selected)
+            if self.project_folder:
+                project.read_project(self.project_folder, selected)
+            else:
+                chat_files.attachment_parts(selected)
         except (ValueError, OSError) as error:
             self.status.set(str(error))
             return
         self.files = selected
-        self.status.set("{} project file(s) attached.".format(len(selected)))
+        self.status.set("{} file(s) attached.".format(len(selected)))
         self.update_controls()
         self.tabs.select(self.chat_tab)
         self.prompt.focus_set()
@@ -962,19 +1039,52 @@ class App:
         model = self.model_ids[self.model.get()]
         try:
             if not self.active_thread():
+                attachments, search = self.files, self.search_web.get()
                 thread = self.conversations.create(
-                    self.session.account.client_id, self.project_folder, objective.splitlines()[0][:80],
+                    self.session.account.client_id, self.conversation_scope(), objective.splitlines()[0][:80],
                 )
                 if self.organize_mode:
                     self.organization_thread = thread
                 self.load_threads(thread)
+                self.files = attachments
+                self.search_web.set(search)
                 self.prompt.insert("1.0", objective)
         except sqlite3.Error as error:
             self.status.set(str(error))
             return
+        if not self.project_folder:
+            self.request_chat(objective, model)
+            return
         if self.task_mode.get():
             self.task_run = ProjectTask(objective, model, organizing=self.organize_mode)
         self.request_step(objective, model, new_message=True)
+
+    def request_chat(self, message, model):
+        thread = self.active_thread()
+        try:
+            history = self.conversations.context(thread, include_imported=self.share_import.get())
+        except sqlite3.Error as error:
+            self.status.set(str(error))
+            return
+        session, paths, search = self.session, list(self.files), self.search_web.get()
+
+        def ask():
+            attachments = chat_files.attachment_parts(paths)
+            return service.chat(session, model, message, history=history, attachments=attachments, search=search)
+
+        def show(answer):
+            self.pending_prompt = ""
+            self.conversations.append(thread, ("You", message), ("Assistant", answer))
+            if self.prompt.get("1.0", "end-1c").strip() == message:
+                self.prompt.delete("1.0", "end")
+            self.share_import.set(False)
+            self.show_thread()
+            self.status.set("Response received.")
+
+        self.pending_prompt = message
+        self.tabs.select(self.chat_tab)
+        self.show_thread()
+        self.work("Waiting for a response…", ask, show)
 
     def request_step(self, objective, model, *, new_message=False):
         session = self.session
@@ -1209,14 +1319,11 @@ class App:
         self.diff.configure(state="disabled")
 
     def apply_selected(self):
+        if self.tabs.select() != str(self.review):
+            return
         name = self.edit_picker.get()
         if name in self.moves:
-            if messagebox.askyesno("Move file", self.describe_move(self.moves[name]), parent=self.window):
-                self.apply_file_moves({name: self.moves[name]})
-            return
-        if not messagebox.askyesno(
-            "Save file edit", "Apply the reviewed edit to {}?".format(name), parent=self.window
-        ):
+            self.apply_file_moves({name: self.moves[name]})
             return
         try:
             project.apply_edit(self.project_folder, self.snapshots[name], self.edits[name])

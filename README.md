@@ -4,15 +4,21 @@ Project File Assistant is an independent desktop client for working in a local p
 
 ## Start
 
-1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.7.0.zip).
+1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.8.0.zip).
 2. On Windows 7 SP1, install [Python 3.8.10](https://www.python.org/downloads/release/python-3810/). Choose the installer that matches Windows, 32-bit or 64-bit. Keep Python Launcher and Tcl/Tk enabled.
 3. Double-click `Start.cmd`. On first launch it sets up a private environment using the libraries included in the release ZIP. A Git checkout downloads those libraries through pip.
 4. Click **Continue with ChatGPT** and finish the sign-in prompt in your browser. The app uses your eligible ChatGPT plan or credits.
 
+## General chat
+
+Use **General chat** in the sidebar for questions, writing, or help with an attachment without opening a folder. **Attach files** accepts UTF-8 text, PDFs, PNGs, JPEGs, and WebP images. Under **Context**, **Search the web** enables web search when your model and account support it. General chats have their own local history.
+
+The ChatGPT sign-in API supports a subset of ChatGPT features. Voice, image generation, and built-in computer use are outside this release.
+
 ## Work in a project
 
 - Open a project folder and choose **New chat**. Use **Attach files** to select UTF-8 files. Under **Context**, enable **Share project filenames** if you want the assistant to ask for specific files first.
-- Press **Enter** to send or **Shift+Enter** for a new line. When a reply proposes changes, **Review** shows how many items are waiting. Preview each diff before applying it. **Undo last save** restores the previous contents if the saved file hasn't changed.
+- Press **Enter** to send or **Shift+Enter** for a new line. **Review** shows pending changes. Clicking **Apply edit** or **Move file** in the preview approves that change directly. **Undo last save** restores the previous contents if the saved file hasn't changed.
 - Review the exact command before running a build or test. It runs with your Windows account's permissions. Command output stays on your PC unless you include it in a request.
 - Use **Tools → Project changes (Git)** to see Git status and diffs. Git must already be installed and available on PATH.
 
@@ -31,6 +37,10 @@ Select **Stop task** to stop follow-ups. A command you already approved can fini
 3. Open **Review** to check each source and destination. Move or skip individual files, or use **Review all moves** for a batch. The app creates subfolders as needed and refuses to overwrite existing files.
 
 Use **Undo last move** in the same chat to restore the last approved move or batch. A file that changed after its preview or moved after its last approval needs a fresh review.
+
+## Windows desktop tools
+
+Under **Tools**, you can open the project in Explorer or choose a local file or application to open. **Run a program as administrator** lets you select a Windows executable and hands the request to Windows. You respond to the UAC prompt yourself. The assistant applies changes, runs commands, and requests elevation only through the relevant controls.
 
 ## Chat history
 

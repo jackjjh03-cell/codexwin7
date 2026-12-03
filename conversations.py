@@ -8,6 +8,7 @@ from contextlib import closing
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 CONTEXT_LIMIT = 24_000
+GENERAL_CHAT = "@general-chat"
 
 
 class Conversations:
@@ -70,8 +71,9 @@ class Conversations:
                 (account,),
             ).fetchall()
             older = db.execute(
-                "SELECT folder FROM threads WHERE account = ? GROUP BY folder ORDER BY MAX(rowid) DESC LIMIT 20",
-                (account,),
+                "SELECT folder FROM threads WHERE account = ? AND folder <> ? "
+                "GROUP BY folder ORDER BY MAX(rowid) DESC LIMIT 20",
+                (account, GENERAL_CHAT),
             ).fetchall()
         folders = {}
         for (path,) in projects + older:

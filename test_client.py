@@ -16,11 +16,13 @@ from zipfile import ZipFile
 
 import rsa
 
+import chat_files
 import chat_import
 import commands
+import desktop
 import project
 import service
-from conversations import Conversations
+from conversations import GENERAL_CHAT, Conversations
 
 
 class LocalEdits(unittest.TestCase):
@@ -173,6 +175,43 @@ class FileOrganization(unittest.TestCase):
         self.source.write_bytes(b"updated")
         with self.assertRaisesRegex(ValueError, "changed after review"):
             project.apply_move(self.folder, move)
+
+
+class GeneralChatTools(unittest.TestCase):
+    def test_general_chat_is_not_a_recent_project(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            store = Conversations(folder)
+            thread = store.create("account", GENERAL_CHAT, "A general chat")
+            store.append(thread, ("You", "Hello"))
+            self.assertEqual(store.list("account", GENERAL_CHAT), [(thread, "A general chat")])
+            self.assertEqual(store.recent_projects("account"), [])
+
+    def test_files_become_only_the_expected_message_parts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            text, image, pdf = (folder / name for name in ("note.txt", "image.png", "report.pdf"))
+            text.write_text("Reference", encoding="utf-8")
+            image.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            pdf.write_bytes(b"%PDF-fixture")
+            parts = chat_files.attachment_parts([text, image, pdf])
+        self.assertEqual(json.loads(parts[0]["text"]), {"filename": "note.txt", "text": "Reference"})
+        self.assertTrue(parts[1]["image_url"].startswith("data:image/png;base64,"))
+        self.assertTrue(parts[2]["file_data"].startswith("data:application/pdf;base64,"))
+
+    def test_administrator_launch_defers_to_windows_and_handles_cancellation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            program = Path(temporary) / "fixture.exe"
+            program.touch()
+            cancelled = OSError("Cancelled")
+            cancelled.winerror = 1223
+            with patch.object(desktop, "available", return_value=True), \
+                    patch.object(desktop.os, "startfile", create=True, side_effect=[None, cancelled]) as start:
+                self.assertTrue(desktop.open_item(program))
+                start.assert_called_once_with(str(program), "open")
+                self.assertFalse(desktop.open_item(program, administrator=True))
+                self.assertEqual(start.call_count, 2)
+                start.assert_called_with(str(program), "runas")
 
 
 class ChatHistoryImport(unittest.TestCase):
@@ -393,6 +432,27 @@ class ModelRequest(unittest.TestCase):
         payload = json.loads(body["input"][0]["content"])
         self.assertEqual(payload, {"task": "Group documents", "filenames": ["a.txt", "photo.jpg"],
                                    "completed_actions": []})
+
+    def test_general_chat_uses_typed_attachments_and_returns_web_sources(self):
+        annotation = {"type": "url_citation", "title": "Example source", "url": "https://example.com/"}
+        answer = {"type": "response.completed", "response": {"output": [
+            {"type": "message", "content": [{"annotations": [annotation]}]},
+        ]}}
+        response = io.BytesIO(
+            b'data: {"type":"response.output_text.delta","delta":"Answer"}\n\n'
+            + ("data: " + json.dumps(answer) + "\n\n").encode("utf-8")
+        )
+        image = {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+        history = [{"speaker": "You", "text": "Earlier message"}, {"speaker": "Local action", "text": "Private"}]
+        with patch.object(service, "request", return_value=response) as request:
+            text = service.chat(self.session, "test-model", "What is this?", history=history,
+                                attachments=[image], search=True)
+        body = request.call_args.kwargs["body"]
+        self.assertEqual(body["tools"], [{"type": "web_search"}])
+        self.assertEqual(body["input"][0], {"role": "user", "content": "Earlier message"})
+        self.assertEqual(body["input"][1]["content"][-1], image)
+        self.assertIn("Answer\n\nSources", text)
+        self.assertIn("https://example.com/", text)
 
 
 if __name__ == "__main__":
