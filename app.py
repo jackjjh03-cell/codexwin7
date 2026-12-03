@@ -1,10 +1,12 @@
 """Windows 7-compatible Tk desktop interface."""
 
 import json
+import os
 import platform
 import queue
 import sqlite3
 import sys
+import tempfile
 import threading
 import tkinter as tk
 import webbrowser
@@ -37,6 +39,15 @@ class ProjectTask:
     requesting: bool = False
 
 
+@dataclass
+class LiveReply:
+    thread: str
+    message: str
+    events: object = field(default_factory=queue.Queue)
+    cancelled: object = field(default_factory=threading.Event)
+    text: str = ""
+
+
 class App:
     def __init__(self, window):
         self.window = window
@@ -55,6 +66,10 @@ class App:
         self.plan_id = None
         self.live_command = None
         self.command_events = queue.Queue()
+        self.live_reply = None
+        self.draft_key = None
+        self.draft_value = ""
+        self.draft_after = None
         self.close_requested = False
         self.search_results = {}
         self.threads = {}
@@ -174,6 +189,9 @@ class App:
         self.chats_menu.add_separator()
         self.chats_menu.add_command(label="Rename selected chat...", command=self.rename_thread)
         self.chats_menu.add_command(label="Delete selected chat...", command=self.delete_thread)
+        self.chats_menu.add_separator()
+        self.chats_menu.add_command(label="Export transcript...", command=self.export_conversation)
+        self.chats_menu.add_command(label="Copy last reply", command=self.copy_latest_reply)
 
         self.account_row = ttk.Frame(sidebar, style="Sidebar.TFrame")
         self.account_row.pack(fill="x")
@@ -372,6 +390,7 @@ class App:
         self.context_menu.add_checkbutton(label="Search the web", variable=self.search_web)
         self.submit = ttk.Button(row, text="Send", style="Accent.TButton", command=self.submit_edit)
         self.submit.pack(side="right")
+        self.stop_reply_button = ttk.Button(row, text="Stop reply", command=self.stop_reply)
         self.task_checkbox = ttk.Checkbutton(row, text="Project task", variable=self.task_mode,
                                             command=self.toggle_task_mode)
         self.task_checkbox.pack(side="left", padx=(0, 5))
@@ -421,6 +440,51 @@ class App:
         if self.prompt.edit_modified():
             self.prompt.edit_modified(False)
             self.update_prompt_hint()
+            if self.draft_key:
+                if self.draft_after is not None:
+                    self.window.after_cancel(self.draft_after)
+                self.draft_after = self.window.after(300, self.flush_draft)
+
+    def flush_draft(self):
+        if self.draft_after is not None:
+            self.window.after_cancel(self.draft_after)
+            self.draft_after = None
+        if self.draft_key is None:
+            return
+        text = self.prompt.get("1.0", "end-1c")
+        if text != self.draft_value:
+            try:
+                self.conversations.save_draft(*self.draft_key, text)
+                self.draft_value = text
+            except sqlite3.Error:
+                self.status.set("The draft could not be saved on this PC.")
+
+    def load_draft(self):
+        self.draft_key = None
+        self.draft_value = ""
+        if self.session:
+            self.draft_key = (self.session.account.client_id, self.conversation_scope(), self.active_thread())
+            try:
+                self.draft_value = self.conversations.draft(*self.draft_key)
+            except sqlite3.Error:
+                self.status.set("The saved draft could not be loaded.")
+        self.prompt.delete("1.0", "end")
+        if self.draft_value:
+            self.prompt.insert("1.0", self.draft_value)
+        self.prompt.edit_reset()
+        self.prompt.edit_modified(False)
+        self.update_prompt_hint()
+
+    def sent_draft(self, message):
+        if self.prompt.get("1.0", "end-1c").strip() == message:
+            return self.draft_value
+        return None
+
+    def clear_sent_prompt(self):
+        self.draft_value = ""
+        self.prompt.delete("1.0", "end")
+        self.prompt.edit_reset()
+        self.update_prompt_hint()
 
     def view_changed(self, event=None):
         active = self.tabs.select()
@@ -493,7 +557,7 @@ class App:
             widget.state(["!disabled"] if self.project_folder is not None and not self.busy else ["disabled"])
         selected = chat_ready and self.active_thread() is not None
         self.chats_menu.entryconfigure(0, state="normal" if chat_ready else "disabled")
-        for entry in (2, 3):
+        for entry in (2, 3, 5, 6):
             self.chats_menu.entryconfigure(entry, state="normal" if selected else "disabled")
         self.tools_menu.entryconfigure(0, state="normal" if has_project else "disabled")
         self.tools_menu.entryconfigure(1, state="normal" if self.command_output else "disabled")
@@ -542,14 +606,21 @@ class App:
     def update_task_controls(self):
         if self.task_run:
             self.submit.pack_forget()
+            self.stop_reply_button.pack_forget()
             self.stop_button.pack(side="right")
             if self.task_run.paused and not self.busy:
                 self.continue_button.pack(side="right", padx=(0, 6))
             else:
                 self.continue_button.pack_forget()
+        elif self.live_reply:
+            self.submit.pack_forget()
+            self.stop_button.pack_forget()
+            self.continue_button.pack_forget()
+            self.stop_reply_button.pack(side="right")
         else:
             self.stop_button.pack_forget()
             self.continue_button.pack_forget()
+            self.stop_reply_button.pack_forget()
             self.submit.pack(side="right")
 
     def update_account_controls(self):
@@ -610,6 +681,7 @@ class App:
 
     def poll(self):
         self.poll_callback = None
+        self.poll_reply()
         if self.live_command is not None:
             chunks = []
             while True:
@@ -664,10 +736,13 @@ class App:
             self.update_controls()
 
     def close(self):
+        self.flush_draft()
         if self.live_command is not None:
             self.close_requested = True
             self.stop_command()
         else:
+            if self.live_reply is not None:
+                self.stop_reply()
             if self.poll_callback is not None:
                 self.window.after_cancel(self.poll_callback)
                 self.poll_callback = None
@@ -746,7 +821,7 @@ class App:
     def active_thread(self):
         return self.selected_thread
 
-    def save_project(self, entries=()):
+    def save_project(self, entries=(), sent_draft=None):
         root, thread = self.project_folder, self.active_thread()
         if not root or not thread:
             return True
@@ -765,7 +840,7 @@ class App:
                     "command": self.suggested_command,
                     "summary": self.summary.get(),
                 }
-            self.conversations.save_checkpoint(thread, data, entries)
+            self.conversations.save_checkpoint(thread, data, entries, sent_draft)
             return True
         except (sqlite3.Error, ValueError) as error:
             self.status.set("Could not save project progress. {}".format(error))
@@ -856,6 +931,7 @@ class App:
             self.switch_thread()
 
     def switch_thread(self):
+        self.flush_draft()
         self.task_run = None
         if self.organize_mode and self.selected_thread != self.organization_thread:
             self.organize_mode = False
@@ -863,7 +939,7 @@ class App:
             self.share_index.set(self.previous_index_option)
         self.pending_prompt = ""
         self.reset_review()
-        self.prompt.delete("1.0", "end")
+        self.load_draft()
         self.command_output = ""
         self.undo_rows = []
         self.share_output.set(False)
@@ -902,7 +978,9 @@ class App:
             self.write_messages("end-1c", rows)
             if self.pending_prompt:
                 self.write_messages("end-1c", [(None, "You", self.pending_prompt)])
-            if self.pending_prompt or (self.task_run and self.task_run.requesting):
+            if self.live_reply and self.live_reply.text:
+                self.write_messages("end-1c", [(None, "Assistant", self.live_reply.text)])
+            elif self.pending_prompt or (self.task_run and self.task_run.requesting):
                 self.transcript.insert("end-1c", "Waiting for a response...\n", "activity")
             self.transcript.see("end")
         else:
@@ -960,6 +1038,7 @@ class App:
             try:
                 with self.journal.locked():
                     self.conversations.delete(self.active_thread())
+                self.draft_key = None
                 self.load_threads()
             except (sqlite3.Error, RuntimeError) as error:
                 self.status.set(str(error))
@@ -978,6 +1057,41 @@ class App:
                 self.thread_heading.set(name + (" · Imported" if self.imported_thread else ""))
             except sqlite3.Error as error:
                 self.status.set(str(error))
+
+    def export_conversation(self):
+        thread = self.active_thread()
+        path = filedialog.asksaveasfilename(
+            parent=self.window, title="Export transcript", initialfile="conversation.md", defaultextension=".md",
+            filetypes=(("Markdown", "*.md"), ("Plain text", "*.txt")),
+        )
+        if not path:
+            return
+        destination = Path(path)
+
+        def write():
+            fd, temporary = tempfile.mkstemp(prefix=".conversation-", dir=str(destination.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    self.conversations.transcript(thread, stream, markdown=destination.suffix.lower() == ".md")
+                os.replace(temporary, destination)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+
+        self.work("Exporting the transcript…", write,
+                  lambda result: self.status.set("Saved " + destination.name))
+
+    def copy_latest_reply(self):
+        try:
+            answer = self.conversations.latest_reply(self.active_thread())
+            if not answer:
+                self.status.set("This conversation has no assistant reply yet.")
+                return
+            self.window.clipboard_clear()
+            self.window.clipboard_append(answer)
+            self.status.set("Copied the latest reply.")
+        except sqlite3.Error as error:
+            self.status.set(str(error))
 
     def import_history(self):
         path = filedialog.askopenfilename(
@@ -1283,15 +1397,19 @@ class App:
         try:
             if not self.active_thread():
                 attachments, search = self.files, self.search_web.get()
+                draft = self.prompt.get("1.0", "end-1c")
                 thread = self.conversations.create(
                     self.session.account.client_id, self.conversation_scope(), objective.splitlines()[0][:80],
+                    draft=draft,
                 )
+                self.draft_key = None
                 if self.organize_mode:
                     self.organization_thread = thread
                 self.load_threads(thread)
                 self.files = attachments
                 self.search_web.set(search)
-                self.prompt.insert("1.0", objective)
+            else:
+                self.flush_draft()
         except sqlite3.Error as error:
             self.status.set(str(error))
             return
@@ -1310,24 +1428,92 @@ class App:
             self.status.set(str(error))
             return
         session, paths, search = self.session, list(self.files), self.search_web.get()
+        reply = LiveReply(thread, message)
 
-        def ask():
-            attachments = chat_files.attachment_parts(paths)
-            return service.chat(session, model, message, history=history, attachments=attachments, search=search)
+        def run():
+            try:
+                service.check_reply_cancelled(reply.cancelled)
+                attachments = chat_files.attachment_parts(paths)
+                answer = service.chat(
+                    session, model, message, history=history, attachments=attachments, search=search,
+                    on_delta=lambda text: reply.events.put(("delta", text)), cancelled=reply.cancelled,
+                )
+                reply.events.put(("done", answer))
+            except Exception as error:
+                reply.events.put(("error", error))
 
-        def show(answer):
-            self.pending_prompt = ""
-            self.conversations.append(thread, ("You", message), ("Assistant", answer))
-            if self.prompt.get("1.0", "end-1c").strip() == message:
-                self.prompt.delete("1.0", "end")
-            self.share_import.set(False)
-            self.show_thread()
-            self.status.set("Response received.")
-
+        self.live_reply = reply
+        self.busy = True
         self.pending_prompt = message
         self.tabs.select(self.chat_tab)
         self.show_thread()
-        self.work("Waiting for a response…", ask, show)
+        self.status.set("Waiting for a response…")
+        self.update_controls()
+        threading.Thread(target=run, daemon=True).start()
+
+    def poll_reply(self, *, stopping=False):
+        reply = self.live_reply
+        if reply is None:
+            return
+        deltas = []
+        while True:
+            try:
+                kind, value = reply.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "delta":
+                deltas.append(value)
+            elif kind == "done":
+                self.finish_reply(reply, value, "Response received.")
+                return
+            else:
+                note = "Reply stopped." if stopping else "Reply interrupted."
+                status = str(value) if isinstance(value, (service.ServiceError, ValueError, OSError)) else note
+                self.finish_reply(reply, reply.text + "".join(deltas), status, note)
+                return
+        if stopping:
+            self.finish_reply(reply, reply.text + "".join(deltas), "Reply stopped.", "Reply stopped.")
+        elif deltas:
+            self.show_reply_delta(reply, "".join(deltas))
+
+    def show_reply_delta(self, reply, delta):
+        first = not reply.text
+        reply.text += delta
+        if first:
+            self.show_thread()
+            self.status.set("Responding…")
+            return
+        at_bottom = self.transcript.yview()[1] >= 0.98
+        self.transcript.configure(state="normal")
+        self.transcript.insert("end-2c", delta, ("message", "assistant"))
+        if at_bottom:
+            self.transcript.see("end")
+        self.transcript.configure(state="disabled")
+
+    def finish_reply(self, reply, answer, status, note=None):
+        self.live_reply = None
+        self.pending_prompt = ""
+        self.busy = False
+        if answer.strip():
+            entries = [("You", reply.message), ("Assistant", answer)]
+            if note:
+                entries.append(("Local action", note))
+            sent = self.sent_draft(reply.message)
+            try:
+                self.conversations.append(reply.thread, *entries, sent_draft=sent)
+                if sent is not None:
+                    self.clear_sent_prompt()
+            except sqlite3.Error:
+                status = "The reply could not be saved to conversation history."
+        self.share_import.set(False)
+        self.show_thread()
+        self.status.set(status)
+        self.update_controls()
+
+    def stop_reply(self):
+        if self.live_reply:
+            self.live_reply.cancelled.set()
+            self.poll_reply(stopping=True)
 
     def request_step(self, objective, model, *, new_message=False):
         session = self.session
@@ -1393,15 +1579,16 @@ class App:
                 task.requesting = False
                 task.started = True
             self.summary.set(summary if len(summary) <= 320 else summary[:317] + "...")
-            if new_message and self.prompt.get("1.0", "end-1c").strip() == objective and (task or not self.suggested):
-                self.prompt.delete("1.0", "end")
+            sent = self.sent_draft(objective) if new_message and (task or not self.suggested) else None
             self.share_output.set(False)
             self.share_import.set(False)
             self.refresh_review()
             actionable = self.edits or self.moves or self.suggested or self.suggested_command
             if task and not actionable:
                 self.task_run = None
-            saved = self.save_project(messages)
+            saved = self.save_project(messages, sent)
+            if saved and sent is not None:
+                self.clear_sent_prompt()
             self.show_thread()
             if not saved:
                 return

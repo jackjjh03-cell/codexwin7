@@ -4,7 +4,7 @@ Project File Assistant is an independent desktop client for working in a local p
 
 ## Start
 
-1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.9.0.zip).
+1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.10.0.zip).
 2. On Windows 7 SP1, install [Python 3.8.10](https://www.python.org/downloads/release/python-3810/). Choose the installer that matches Windows, 32-bit or 64-bit. Keep Python Launcher and Tcl/Tk enabled.
 3. Double-click `Start.cmd`. On first launch it sets up a private environment using the libraries included in the release ZIP. A Git checkout downloads those libraries through pip.
 4. Click **Continue with ChatGPT** and finish the sign-in prompt in your browser. The app uses your eligible ChatGPT plan or credits.
@@ -14,6 +14,8 @@ Use **Tools → Check setup** to see the Windows, Python, and Tk versions and ch
 ## General chat
 
 Use **General chat** in the sidebar for questions, writing, or help with an attachment without opening a folder. **Attach files** accepts UTF-8 text, PDFs, PNGs, JPEGs, and WebP images. Under **Context**, **Search the web** enables web search when your model and account support it. General chats have their own local history.
+
+Replies appear as they arrive. **Stop reply** keeps any text already received. When no answer has arrived, the prompt stays available to resend. Unsent text is saved locally by chat, including a new chat you haven't sent yet.
 
 The ChatGPT sign-in API supports a subset of ChatGPT features. Voice, image generation, and built-in computer use are outside this release.
 
@@ -50,6 +52,8 @@ Under **Tools**, you can open the project in Explorer or choose a local file or 
 ## Chat history
 
 Your conversations in this app are saved on this PC by account and project. Search by title in the sidebar, or use **Load earlier messages** to read more of a conversation.
+
+**Chat options** can copy the last reply or export the full transcript as Markdown or plain text. Exports contain messages and local action notes. They exclude unsent drafts and the contents of attached files.
 
 To bring in past ChatGPT chats, [export your ChatGPT data](https://help.openai.com/en/articles/7260999-how-do-i-export-my-chatgpt-history-and-data). Open a project and choose **Chat options → Import ChatGPT history**. Select the ZIP or a conversation JSON file, then pick chats to import. The app imports text from the active branch of each selected chat. Imported messages stay local unless you choose to include them under **Context**. ChatGPT account history does not sync automatically.
 

@@ -5,9 +5,10 @@ import hashlib
 import json
 import secrets
 import ssl
+import threading
 import time
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -30,6 +31,10 @@ class ServiceError(Exception):
 
 
 class SessionExpired(ServiceError):
+    pass
+
+
+class ReplyStopped(ServiceError):
     pass
 
 
@@ -125,8 +130,13 @@ class Session:
     access_token: str
     refresh_token: str
     expires_at: float
+    token_lock: object = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def access(self):
+        with self.token_lock:
+            return self.access_locked()
+
+    def access_locked(self):
         if time.monotonic() < self.expires_at - 60:
             return self.access_token
         if not self.refresh_token:
@@ -145,6 +155,10 @@ class Session:
         return self.access_token
 
     def revoke(self):
+        with self.token_lock:
+            self.revoke_locked()
+
+    def revoke_locked(self):
         if self.refresh_token:
             config = get_json(ISSUER + "/.well-known/openid-configuration")
             endpoint = config.get("revocation_endpoint", "")
@@ -309,10 +323,11 @@ def models(session):
     return result
 
 
-def stream_events(response):
+def stream_events(response, *, cancelled=None):
     lines = []
     size = 0
     for raw in response:
+        check_reply_cancelled(cancelled)
         if raw in (b"\n", b"\r\n"):
             if lines:
                 data = b"\n".join(lines)
@@ -382,7 +397,7 @@ def propose(session, model, task, files, *, history=(), index=(), command_output
     return stream_response(session, body)
 
 
-def chat(session, model, message, *, history=(), attachments=(), search=False):
+def chat(session, model, message, *, history=(), attachments=(), search=False, on_delta=None, cancelled=None):
     roles = {"You": "user", "Assistant": "assistant"}
     messages = [
         {"role": roles[item["speaker"]], "content": item["text"]}
@@ -405,7 +420,7 @@ def chat(session, model, message, *, history=(), attachments=(), search=False):
     }
     if search:
         body["tools"] = [{"type": "web_search"}]
-    answer = stream_response(session, body, include_sources=search)
+    answer = stream_response(session, body, include_sources=search, on_delta=on_delta, cancelled=cancelled)
     if not answer.strip():
         raise ServiceError("The model did not return a text reply.")
     return answer
@@ -429,19 +444,25 @@ def response_sources(response):
     return "\n\nSources\n" + "\n".join("- {}  {}".format(title, url) for url, title in sources.items())
 
 
-def stream_response(session, body, *, include_sources=False):
+def stream_response(session, body, *, include_sources=False, on_delta=None, cancelled=None):
     chunks = []
     size = 0
     try:
-        with request(RESOURCE + "/responses", bearer=session.access(), body=body, stream=True) as response:
-            for event in stream_events(response):
+        check_reply_cancelled(cancelled)
+        token = session.access()
+        check_reply_cancelled(cancelled)
+        with request(RESOURCE + "/responses", bearer=token, body=body, stream=True) as response:
+            for event in stream_events(response, cancelled=cancelled):
+                check_reply_cancelled(cancelled)
                 event_type = event.get("type")
-                if event_type == "response.output_text.delta":
+                if event_type in ("response.output_text.delta", "response.refusal.delta"):
                     delta = event["delta"]
                     size += len(delta)
                     if size > 1024 * 1024:
                         raise ServiceError("The response was too large. Try a smaller request.")
                     chunks.append(delta)
+                    if on_delta:
+                        on_delta(delta)
                 elif event_type == "response.completed":
                     text = "".join(chunks)
                     if text and include_sources:
@@ -453,5 +474,12 @@ def stream_response(session, body, *, include_sources=False):
                         raise ServiceError("Usage limit reached. Open Manage usage to check your plan.")
                     raise ServiceError("OpenAI did not complete the response. Try a smaller request.")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        check_reply_cancelled(cancelled)
         raise ServiceError("The response stream was interrupted or unreadable.") from None
+    check_reply_cancelled(cancelled)
     raise ServiceError("The response stream closed before completion.")
+
+
+def check_reply_cancelled(cancelled):
+    if cancelled is not None and cancelled.is_set():
+        raise ReplyStopped("Reply stopped.")

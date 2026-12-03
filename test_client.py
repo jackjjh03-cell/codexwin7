@@ -274,6 +274,35 @@ class GeneralChatTools(unittest.TestCase):
             self.assertEqual(store.list("account", GENERAL_CHAT), [(thread, "A general chat")])
             self.assertEqual(store.recent_projects("account"), [])
 
+    def test_new_chat_draft_is_promoted_and_a_newer_draft_survives_a_reply(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = Conversations(Path(temporary))
+            store.save_draft("account", GENERAL_CHAT, None, "First draft")
+            store.save_draft("another", GENERAL_CHAT, None, "Separate draft")
+            thread = store.create("account", GENERAL_CHAT, "First chat", draft="First draft")
+            self.assertEqual(store.draft("account", GENERAL_CHAT, None), "")
+            self.assertEqual(store.draft("account", GENERAL_CHAT, thread), "First draft")
+            self.assertEqual(store.draft("another", GENERAL_CHAT, None), "Separate draft")
+            store.save_draft("account", GENERAL_CHAT, thread, "Newer draft")
+            store.append(thread, ("You", "First draft"), ("Assistant", "First answer"), sent_draft="First draft")
+            self.assertEqual(store.draft("account", GENERAL_CHAT, thread), "Newer draft")
+            store.append(thread, ("You", "Newer draft"), ("Assistant", "Second answer"), sent_draft="Newer draft")
+            self.assertEqual(store.draft("account", GENERAL_CHAT, thread), "")
+
+    def test_transcript_exports_messages_beyond_the_visible_page(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = Conversations(Path(temporary))
+            thread = store.create("account", GENERAL_CHAT, "A long chat")
+            store.append(thread, *(("You", "Message {}".format(index)) for index in range(60)),
+                         ("Assistant", "Final answer"))
+            document = io.StringIO()
+            store.transcript(thread, document, markdown=True)
+            result = document.getvalue()
+            self.assertIn("# A long chat\n", result)
+            self.assertIn("## You\n\nMessage 0\n", result)
+            self.assertIn("## Assistant\n\nFinal answer\n", result)
+            self.assertEqual(store.latest_reply(thread), "Final answer")
+
     def test_files_become_only_the_expected_message_parts(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -540,6 +569,26 @@ class ModelRequest(unittest.TestCase):
         self.assertEqual(body["input"][1]["content"][-1], image)
         self.assertIn("Answer\n\nSources", text)
         self.assertIn("https://example.com/", text)
+
+    def test_chat_stream_stops_between_events(self):
+        cancelled = threading.Event()
+        response = io.BytesIO(
+            b'data: {"type":"response.output_text.delta","delta":"First"}\n\n'
+            b'data: {"type":"response.output_text.delta","delta":"Second"}\n\n'
+            b'data: {"type":"response.completed"}\n\n'
+        )
+        received = []
+
+        def on_delta(delta):
+            received.append(delta)
+            cancelled.set()
+
+        with patch.object(service, "request", return_value=response):
+            with self.assertRaises(service.ReplyStopped):
+                service.chat(self.session, "test-model", "Answer in sections", on_delta=on_delta,
+                             cancelled=cancelled)
+        self.assertEqual(received, ["First"])
+        self.assertTrue(response.closed)
 
 
 if __name__ == "__main__":

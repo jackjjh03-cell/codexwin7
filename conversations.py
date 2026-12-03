@@ -55,6 +55,13 @@ class Conversations:
                     payload TEXT NOT NULL,
                     UNIQUE (thread, plan, name)
                 );
+                CREATE TABLE IF NOT EXISTS conversation_drafts (
+                    account TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    thread TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    PRIMARY KEY (account, folder, thread)
+                );
             """)
 
     def connect(self):
@@ -69,13 +76,18 @@ class Conversations:
                 (account, os.path.normcase(str(folder))),
             ).fetchall()
 
-    def create(self, account, folder, title):
+    def create(self, account, folder, title, *, draft=None):
         thread = uuid4().hex
+        scope = os.path.normcase(str(folder))
         with closing(self.connect()) as db, db:
             db.execute(
                 "INSERT INTO threads VALUES (?, ?, ?, ?)",
-                (thread, account, os.path.normcase(str(folder)), title),
+                (thread, account, scope, title),
             )
+            if draft is not None:
+                db.execute("DELETE FROM conversation_drafts WHERE account=? AND folder=? AND thread=''",
+                           (account, scope))
+                db.execute("INSERT INTO conversation_drafts VALUES (?, ?, ?, ?)", (account, scope, thread, draft))
         return thread
 
     def recent_projects(self, account):
@@ -135,21 +147,46 @@ class Conversations:
 
     def delete(self, thread):
         with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM conversation_drafts WHERE thread = ?", (thread,))
             db.execute("DELETE FROM threads WHERE id = ?", (thread,))
 
-    def append(self, thread, *entries):
+    def draft(self, account, folder, thread):
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT text FROM conversation_drafts WHERE account=? AND folder=? AND thread=?",
+                (account, os.path.normcase(str(folder)), thread or ""),
+            ).fetchone()
+        return row[0] if row else ""
+
+    def save_draft(self, account, folder, thread, text):
+        key = (account, os.path.normcase(str(folder)), thread or "")
+        with closing(self.connect()) as db, db:
+            if text and thread:
+                db.execute(
+                    """INSERT OR REPLACE INTO conversation_drafts
+                       SELECT account, folder, id, ? FROM threads WHERE account=? AND folder=? AND id=?""",
+                    (text, *key),
+                )
+            elif text:
+                db.execute("INSERT OR REPLACE INTO conversation_drafts VALUES (?, ?, ?, ?)", (*key, text))
+            else:
+                db.execute("DELETE FROM conversation_drafts WHERE account=? AND folder=? AND thread=?", key)
+
+    def append(self, thread, *entries, sent_draft=None):
         with closing(self.connect()) as db, db:
             db.executemany(
                 "INSERT INTO entries (thread, role, text) VALUES (?, ?, ?)",
                 ((thread, role, text) for role, text in entries),
             )
+            if sent_draft is not None:
+                db.execute("DELETE FROM conversation_drafts WHERE thread=? AND text=?", (thread, sent_draft))
 
     def checkpoint(self, thread):
         with closing(self.connect()) as db:
             row = db.execute("SELECT payload FROM project_checkpoints WHERE thread = ?", (thread,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def save_checkpoint(self, thread, payload, entries=()):
+    def save_checkpoint(self, thread, payload, entries=(), sent_draft=None):
         with closing(self.connect()) as db, db:
             if payload is None:
                 db.execute("DELETE FROM project_checkpoints WHERE thread = ?", (thread,))
@@ -160,6 +197,26 @@ class Conversations:
                 "INSERT INTO entries (thread, role, text) VALUES (?, ?, ?)",
                 ((thread, role, text) for role, text in entries),
             )
+            if sent_draft is not None:
+                db.execute("DELETE FROM conversation_drafts WHERE thread=? AND text=?", (thread, sent_draft))
+
+    def latest_reply(self, thread):
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT text FROM entries WHERE thread=? AND role='Assistant' ORDER BY id DESC LIMIT 1", (thread,),
+            ).fetchone()
+        return row[0] if row else ""
+
+    def transcript(self, thread, stream, *, markdown=False):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT title FROM threads WHERE id=?", (thread,)).fetchone()
+            if row is None:
+                raise ValueError("The conversation is unavailable.")
+            stream.write(("# " if markdown else "") + row[0] + "\n\n")
+            for role, text in db.execute(
+                "SELECT role,text FROM entries WHERE thread=? ORDER BY id", (thread,),
+            ):
+                stream.write(("## " if markdown else "") + role + "\n\n" + text + "\n\n")
 
     def page(self, thread, before=None, limit=50, include_imported=True):
         with closing(self.connect()) as db:
