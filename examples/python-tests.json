@@ -1,0 +1,6 @@
+{
+  "id": "python-tests",
+  "name": "Python tests",
+  "description": "Run the Python unittest suite in the current project with Python 3.8 on Windows.",
+  "command": ["py", "-3.8", "-m", "unittest", "-v"]
+}

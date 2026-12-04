@@ -20,11 +20,13 @@ import chat_import
 import chat_files
 import commands
 import desktop
+import plugins
 import project
 import service
 import workspace_state
 from conversations import GENERAL_CHAT, Conversations
 from settings import Settings
+from ui_theme import Theme
 
 
 @dataclass
@@ -37,6 +39,7 @@ class ProjectTask:
     started: bool = False
     paused: bool = False
     requesting: bool = False
+    effort: str = "auto"
 
 
 @dataclass
@@ -52,6 +55,9 @@ class App:
     def __init__(self, window):
         self.window = window
         self.settings = Settings()
+        self.preferences = self.settings.preferences()
+        self.dark_mode = tk.BooleanVar(value=self.preferences.get("dark_mode") is True)
+        self.plugins = plugins.Registry(self.settings.directory)
         self.conversations = Conversations(self.settings.directory)
         self.journal = workspace_state.Journal(self.conversations, self.settings.directory)
         self.project_folder = None
@@ -62,6 +68,7 @@ class App:
         self.moves = {}
         self.suggested = []
         self.suggested_command = None
+        self.suggested_plugin = None
         self.command_output = ""
         self.undo_rows = []
         self.plan_id = None
@@ -115,34 +122,11 @@ class App:
         window.title(service.APP_NAME)
         window.geometry("1090x730")
         window.minsize(770, 540)
-        style = ttk.Style(window)
-        style.theme_use("clam")
         available = {family.casefold() for family in font.families(window)}
         self.family = "Segoe UI" if "segoe ui" in available else font.nametofont("TkDefaultFont").actual("family")
         self.ui_font = (self.family, 10)
-        style.configure(".", background="#ffffff", foreground="#263148", font=self.ui_font)
-        style.configure("TButton", background="#ffffff", bordercolor="#dbe2ef",
-                        lightcolor="#ffffff", darkcolor="#ffffff", padding=(10, 6))
-        style.map("TButton", background=[("active", "#edf2ff"), ("disabled", "#f5f6fa")])
-        style.configure("Accent.TButton", background="#304fbb", foreground="#ffffff",
-                        bordercolor="#304fbb", lightcolor="#304fbb", darkcolor="#304fbb")
-        style.map("Accent.TButton", background=[("active", "#243e9b"), ("disabled", "#e3e8f5")],
-                  foreground=[("disabled", "#68738b")])
-        style.configure("Sidebar.TFrame", background="#eef2fa")
-        style.configure("Sidebar.TLabel", background="#eef2fa")
-        style.configure("Brand.TLabel", background="#eef2fa", font=(self.family, 12, "bold"))
-        style.configure("Side.TLabel", font=(self.family, 10, "bold"))
-        style.configure("Title.TLabel", font=(self.family, 14, "bold"))
-        style.configure("Welcome.TLabel", font=(self.family, 21, "bold"))
-        style.configure("Muted.TLabel", foreground="#566078")
-        style.configure("Workspace.TNotebook", borderwidth=0, tabmargins=0,
-                        bordercolor="#ffffff", lightcolor="#ffffff", darkcolor="#ffffff")
-        style.layout("Workspace.TNotebook.Tab", [])
-        style.configure("TCombobox", fieldbackground="#ffffff", bordercolor="#dbe2ef")
-        style.map("TCombobox", fieldbackground=[("readonly", "#ffffff")])
-        style.configure("Treeview", background="#eef2fa", fieldbackground="#eef2fa", rowheight=31, borderwidth=0)
-        style.map("Treeview", background=[("selected", "#dbe5ff")], foreground=[("selected", "#203f94")])
-        window.configure(background="#ffffff")
+        self.theme = Theme(window, self.family)
+        self.theme.apply(self.dark_mode.get())
 
         sidebar = ttk.Frame(window, style="Sidebar.TFrame", padding=(13, 14))
         sidebar.pack(side="left", fill="y")
@@ -152,6 +136,8 @@ class App:
         self.build_header(body)
         self.build_workspace(body)
         self.build_composer(body)
+        self.theme.refresh_widgets(window)
+        self.theme.style_overlays(self.transcript, self.diff)
         window.bind("<Control-o>", lambda event: self.folder_button.invoke())
         window.bind("<Control-f>", lambda event: self.chat_search_button.invoke())
         window.bind("<Control-n>", lambda event: self.new_thread_button.invoke())
@@ -200,6 +186,10 @@ class App:
         self.chats_menu.add_command(label="Export transcript...", command=self.export_conversation)
         self.chats_menu.add_command(label="Copy last reply", command=self.copy_latest_reply)
         self.chats_menu.add_command(label="Pin chat", command=self.toggle_pin)
+        self.chats_menu.add_separator()
+        self.chats_menu.add_command(label="How to export ChatGPT history", command=lambda: webbrowser.open(
+            "https://help.openai.com/en/articles/7260999-how-do-i-export-my-chatgpt-history-and-data"
+        ))
 
         self.account_row = ttk.Frame(sidebar, style="Sidebar.TFrame")
         self.account_row.pack(fill="x")
@@ -235,9 +225,13 @@ class App:
         self.tools_menu.add_command(label="Run a program as administrator...", command=self.request_administrator)
         self.tools_menu.add_command(label="Search project...", command=self.open_project_search)
         self.tools_menu.add_command(label="Check setup...", command=self.check_setup)
+        self.tools_menu.add_separator()
+        self.tools_menu.add_checkbutton(label="Dark mode", variable=self.dark_mode, command=self.toggle_theme)
+        self.tools_menu.add_command(label="Local plugins...", command=self.open_plugins)
         self.model = ttk.Combobox(header, state="readonly", width=18)
         self.model.set("Choose a model")
         self.model.pack(side="right")
+        self.model.bind("<<ComboboxSelected>>", self.update_thinking_levels)
 
         subheader = ttk.Frame(body)
         subheader.pack(fill="x")
@@ -246,9 +240,40 @@ class App:
         self.review_button.pack(side="left", padx=5)
         self.output_button = ttk.Button(subheader, text="Output", command=lambda: self.tabs.select(self.terminal_tab))
         self.output_button.pack(side="left")
+        self.thinking = ttk.Combobox(subheader, state="readonly", width=11)
+        self.thinking.pack(side="right", padx=(5, 0))
+        self.thinking.bind("<<ComboboxSelected>>", self.choose_thinking_level)
+        ttk.Label(subheader, text="Thinking", style="Muted.TLabel").pack(side="right", padx=(8, 0))
         self.view_heading = tk.StringVar()
         ttk.Label(subheader, textvariable=self.view_heading, style="Muted.TLabel").pack(side="right")
+        self.update_thinking_levels()
         ttk.Separator(body).pack(fill="x", pady=(6, 8))
+
+    def save_preference(self, key, value):
+        self.preferences[key] = value
+        try:
+            self.settings.save_preferences(self.preferences)
+        except OSError as error:
+            self.status.set("Could not save preferences. {}".format(error))
+
+    def toggle_theme(self):
+        self.theme.apply(self.dark_mode.get())
+        self.theme.style_overlays(self.transcript, self.diff)
+        self.save_preference("dark_mode", self.dark_mode.get())
+
+    def update_thinking_levels(self, event=None):
+        model = self.model_ids.get(self.model.get())
+        levels = service.thinking_levels(model)
+        saved = self.preferences.get("thinking")
+        self.thinking["values"] = [service.THINKING_LABELS[level] for level in levels]
+        self.thinking.set(service.THINKING_LABELS[saved if saved in levels else "auto"])
+        self.thinking.configure(state="readonly" if self.session and not self.busy and len(levels) > 1 else "disabled")
+
+    def selected_effort(self):
+        return next((level for level, label in service.THINKING_LABELS.items() if label == self.thinking.get()), "auto")
+
+    def choose_thinking_level(self, event=None):
+        self.save_preference("thinking", self.selected_effort())
 
     def build_workspace(self, body):
         self.tabs = ttk.Notebook(body, style="Workspace.TNotebook")
@@ -263,12 +288,11 @@ class App:
         message_area.pack(fill="both", expand=True)
         self.transcript = self.text_view(message_area, height=7, flat=True)
         self.transcript.pack(fill="both", expand=True)
-        self.transcript.tag_configure("speaker", foreground="#304fbb", font=(self.family, 10, "bold"), spacing1=10)
+        self.transcript.tag_configure("speaker", font=(self.family, 10, "bold"), spacing1=10)
         self.transcript.tag_configure("message", spacing3=11)
-        self.transcript.tag_configure("user", background="#edf2ff", lmargin1=16, lmargin2=16, rmargin=14)
+        self.transcript.tag_configure("user", lmargin1=16, lmargin2=16, rmargin=14)
         self.transcript.tag_configure("assistant", lmargin1=16, lmargin2=16, rmargin=14)
-        self.transcript.tag_configure("activity", foreground="#59657e", lmargin1=16, lmargin2=16, rmargin=14)
-        self.transcript.tag_configure("search_hit", background="#ffe6a0", foreground="#302500")
+        self.transcript.tag_configure("activity", lmargin1=16, lmargin2=16, rmargin=14)
         self.welcome = ttk.Frame(message_area)
         self.welcome_title = tk.StringVar()
         self.welcome_hint = tk.StringVar()
@@ -307,8 +331,6 @@ class App:
         self.skip_action_menu.add_command(label="Skip command", command=self.skip_command)
         self.diff = self.text_view(self.review, height=7, wrap="none", fixed=True)
         self.diff.pack(fill="both", expand=True)
-        self.diff.tag_configure("added", foreground="#176039", background="#e5f5ee")
-        self.diff.tag_configure("removed", foreground="#9c2338", background="#fbeef0")
         horizontal = ttk.Scrollbar(self.review, orient="horizontal", command=self.diff.xview)
         horizontal.pack(fill="x")
         self.diff.configure(xscrollcommand=horizontal.set)
@@ -458,13 +480,14 @@ class App:
         return menu
 
     def text_view(self, parent, height, wrap="word", fixed=False, editable=False, flat=False):
-        return ScrolledText(
+        view = ScrolledText(
             parent, height=height, wrap=wrap, state="normal" if editable else "disabled",
-            background="#ffffff", foreground="#263148", insertbackground="#263148",
             relief="flat", borderwidth=0, highlightthickness=0 if flat else 1,
-            highlightbackground="#dbe2ef", highlightcolor="#5276cf", padx=10, pady=6,
+            padx=10, pady=6,
             font="TkFixedFont" if fixed else self.ui_font, undo=editable,
         )
+        self.theme.refresh_widgets(view.frame)
+        return view
 
     def send_shortcut(self, event):
         self.submit.invoke()
@@ -565,6 +588,7 @@ class App:
         desktop_ready = desktop.available() and not self.busy
         combinations = [
             (self.account, not self.busy), (self.model, signed_in and not self.busy),
+            (self.thinking, chat_ready and len(self.thinking["values"]) > 1),
             (self.edit_picker, bool(self.edits or self.moves) and not self.busy),
             (self.recent_picker, signed_in and not self.busy and bool(self.recent_folders)),
         ]
@@ -627,6 +651,7 @@ class App:
         pending = len(self.edits) + len(self.moves) + bool(self.suggested) + bool(self.suggested_command)
         self.review_button.configure(text="Review ({})".format(pending) if pending else "Review")
         self.review_button.state(["!disabled"] if pending or self.undo_rows else ["disabled"])
+        self.run_command.configure(text="Review plugin" if self.suggested_plugin else "Review command")
         self.undo.configure(text="Undo last move" if self.undo_rows and "move" in self.undo_rows[0][2]
                             else "Undo last save")
         if len(self.moves) > 1 and ready:
@@ -820,6 +845,7 @@ class App:
             self.plan_text.set(self.session.account.label)
             self.model["values"] = tuple(self.model_ids)
             self.model.current(0)
+            self.update_thinking_levels()
             self.load_accounts(self.session.account)
             if not old_session or old_session.account.client_id != self.session.account.client_id:
                 self.history_scope = None
@@ -849,6 +875,7 @@ class App:
         self.changing_account = False
         self.plan_text.set("")
         self.model.set("Choose a model")
+        self.update_thinking_levels()
         self.history_scope = None
         self.clear_files()
         self.show_chat_matches([])
@@ -876,6 +903,7 @@ class App:
         self.plan_id = None
         self.suggested = []
         self.suggested_command = None
+        self.suggested_plugin = None
         self.summary.set("Proposed edits will appear here")
         self.refresh_review()
 
@@ -899,6 +927,7 @@ class App:
                     "moves": [[name, workspace_state.pack_move(root, move)] for name, move in self.moves.items()],
                     "read": self.suggested,
                     "command": self.suggested_command,
+                    "plugin": self.suggested_plugin,
                     "summary": self.summary.get(),
                 }
             self.conversations.save_checkpoint(thread, data, entries, sent_draft)
@@ -922,6 +951,7 @@ class App:
                 self.summary.set(saved["summary"])
                 self.suggested = saved["read"]
                 self.suggested_command = saved["command"]
+                self.suggested_plugin = saved.get("plugin")
                 if saved["task"]:
                     self.task_run = ProjectTask(**saved["task"])
                     self.task_run.requesting = False
@@ -1294,8 +1324,7 @@ class App:
         listing.pack(fill="both", expand=True)
         scroll = ttk.Scrollbar(listing)
         scroll.pack(side="right", fill="y")
-        choices = tk.Listbox(listing, selectmode="extended", exportselection=False, yscrollcommand=scroll.set,
-                             background="#ffffff", selectbackground="#dbe6ff", selectforeground="#203f94")
+        choices = tk.Listbox(listing, selectmode="extended", exportselection=False, yscrollcommand=scroll.set)
         choices.pack(side="left", fill="both", expand=True)
         scroll.configure(command=choices.yview)
         for chat in chats:
@@ -1315,6 +1344,7 @@ class App:
 
         ttk.Button(row, text="Import selected", style="Accent.TButton", command=confirm).pack(side="right", padx=6)
         dialog.bind("<Escape>", lambda event: dialog.destroy())
+        self.theme.refresh_widgets(dialog)
         dialog.grab_set()
         choices.focus_set()
         self.window.wait_window(dialog)
@@ -1447,6 +1477,141 @@ class App:
 
     def open_in_explorer(self):
         self.launch_desktop_item(self.project_folder)
+
+    def open_plugins(self):
+        try:
+            installed = self.plugins.load()
+        except (OSError, ValueError) as error:
+            self.status.set("Could not load local plugins. {}".format(error))
+            return
+        dialog = tk.Toplevel(self.window)
+        dialog.title("Local plugins")
+        dialog.transient(self.window)
+        dialog.geometry("550x490")
+        dialog.minsize(430, 380)
+        panel = ttk.Frame(dialog, padding=14)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Install a plugin JSON file to add a command to project work. "
+                  "The assistant sees plugin names and descriptions. Commands run after your approval.",
+                  wraplength=400, justify="left").pack(anchor="w", pady=(0, 8))
+        listing = ttk.Frame(panel)
+        listing.pack(fill="x")
+        choices = tk.Listbox(listing, height=6, exportselection=False)
+        choices.pack(side="left", fill="x", expand=True)
+        scroll = ttk.Scrollbar(listing, command=choices.yview)
+        scroll.pack(side="right", fill="y")
+        choices.configure(yscrollcommand=scroll.set)
+        details = self.text_view(panel, height=5, fixed=True)
+        details.pack(pady=(8, 0), fill="both", expand=True)
+        hint = tk.StringVar()
+        ttk.Label(panel, textvariable=hint, style="Muted.TLabel", wraplength=400).pack(anchor="w", pady=5)
+        row = ttk.Frame(panel)
+        row.pack(fill="x", pady=(5, 0))
+
+        def selected():
+            positions = choices.curselection()
+            return tuple(installed.values())[positions[0]] if positions else None
+
+        def show_details(event=None):
+            plugin = selected()
+            self.set_text(details, "{}\n\n{}".format(plugin.description, json.dumps(plugin.command, indent=2))
+                          if plugin else "No plugin selected.")
+            stage.state(["!disabled"] if plugin and self.can_stage_plugin() else ["disabled"])
+            remove.state(["!disabled"] if plugin else ["disabled"])
+
+        def refresh(identifier=None):
+            choices.delete(0, "end")
+            for position, plugin in enumerate(installed.values()):
+                choices.insert("end", "{} ({})".format(plugin.name, plugin.id))
+                if plugin.id == identifier:
+                    choices.selection_set(position)
+                    choices.see(position)
+            if installed and not choices.curselection():
+                choices.selection_set(0)
+            show_details()
+
+        def install():
+            path = filedialog.askopenfilename(parent=dialog, title="Choose a plugin manifest",
+                                              filetypes=(("Plugin manifest", "*.json"),))
+            if not path:
+                return
+            try:
+                plugin = self.plugins.install(Path(path))
+                installed[plugin.id] = plugin
+            except (OSError, ValueError) as error:
+                hint.set(str(error))
+                return
+            refresh(plugin.id)
+            hint.set("Installed " + plugin.name + ".")
+
+        def uninstall():
+            plugin = selected()
+            if plugin:
+                try:
+                    self.plugins.remove(plugin.id)
+                except (OSError, ValueError) as error:
+                    hint.set(str(error))
+                    return
+                installed.pop(plugin.id)
+                refresh()
+                hint.set("Removed " + plugin.name + ".")
+
+        def stage_selected():
+            plugin = selected()
+            if plugin and self.stage_plugin(plugin):
+                dialog.destroy()
+            else:
+                hint.set(self.status.get())
+
+        ttk.Button(row, text="Install JSON...", command=install).pack(side="left")
+        remove = ttk.Button(row, text="Remove", command=uninstall)
+        remove.pack(side="left", padx=5)
+        ttk.Button(row, text="Close", command=dialog.destroy).pack(side="right")
+        stage = ttk.Button(row, text="Stage for review", style="Accent.TButton", command=stage_selected)
+        stage.pack(side="right", padx=5)
+        choices.bind("<<ListboxSelect>>", show_details)
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        if not self.can_stage_plugin():
+            hint.set("Sign in, open a project, and finish any pending review to stage a plugin.")
+        self.theme.refresh_widgets(dialog)
+        refresh()
+        dialog.grab_set()
+        choices.focus_set()
+
+    def can_stage_plugin(self):
+        return bool(self.session and self.project_folder and not (
+            self.busy or self.task_run or self.organize_mode or self.edits or self.moves
+            or self.suggested or self.suggested_command
+        ))
+
+    def stage_plugin(self, plugin):
+        if not self.can_stage_plugin():
+            return False
+        if not self.active_thread():
+            try:
+                draft = self.prompt.get("1.0", "end-1c")
+                attachments = self.files
+                thread = self.conversations.create(self.session.account.client_id, self.conversation_scope(),
+                                                   plugin.name, draft=draft)
+                self.draft_key = None
+                self.load_threads(thread)
+                self.files = attachments
+            except sqlite3.Error as error:
+                self.status.set(str(error))
+                return False
+        previous = self.plan_id, self.summary.get()
+        self.plan_id = uuid4().hex
+        self.suggested_command, self.suggested_plugin = list(plugin.command), plugin.id
+        self.summary.set("Plugin: " + plugin.name)
+        if not self.save_project():
+            self.suggested_command = self.suggested_plugin = None
+            self.plan_id, summary = previous
+            self.summary.set(summary)
+            return False
+        self.tabs.select(self.review)
+        self.update_controls()
+        self.status.set("Review the plugin command before running it.")
+        return True
 
     def open_local_item(self):
         self.choose_desktop_item()
@@ -1595,7 +1760,7 @@ class App:
             self.request_chat(objective, model)
             return
         if self.task_mode.get():
-            self.task_run = ProjectTask(objective, model, organizing=self.organize_mode)
+            self.task_run = ProjectTask(objective, model, organizing=self.organize_mode, effort=self.selected_effort())
         self.request_step(objective, model, new_message=True)
 
     def request_chat(self, message, model):
@@ -1606,6 +1771,7 @@ class App:
             self.status.set(str(error))
             return
         session, paths, search = self.session, list(self.files), self.search_web.get()
+        effort = self.selected_effort()
         reply = LiveReply(thread, message)
 
         def run():
@@ -1614,7 +1780,7 @@ class App:
                 attachments = chat_files.attachment_parts(paths)
                 answer = service.chat(
                     session, model, message, history=history, attachments=attachments, search=search,
-                    on_delta=lambda text: reply.events.put(("delta", text)), cancelled=reply.cancelled,
+                    on_delta=lambda text: reply.events.put(("delta", text)), cancelled=reply.cancelled, effort=effort,
                 )
                 reply.events.put(("done", answer))
             except Exception as error:
@@ -1715,6 +1881,9 @@ class App:
             self.update_controls()
             return
         options = {"history": history, "command_output": command_output}
+        effort = task.effort if task else self.selected_effort()
+        if effort in service.thinking_levels(model) and effort != "auto":
+            options["effort"] = effort
         if task:
             task.steps += 1
             task.requesting = True
@@ -1725,21 +1894,26 @@ class App:
             if task and task.organizing:
                 names = project.project_index(folder, organizing=True)
                 if not names:
-                    return {}, "No eligible files were found in the selected folder.", {}, [], None, {}
+                    return {}, "No eligible files were found in the selected folder.", {}, [], None, None, {}
                 reply = service.propose(session, model, objective, {}, move_index=names, **options)
                 summary, moves = project.parse_moves(reply, folder, names)
-                return {}, summary, {}, [], None, moves
+                return {}, summary, {}, [], None, None, moves
             snapshots = project.read_project(folder, paths)
             file_texts = {name: snapshot.text for name, snapshot in snapshots.items()}
             index = [name for name in project.project_index(folder) if name not in snapshots] if discover else []
-            reply = service.propose(session, model, objective, file_texts, index=index, **options)
+            installed = self.plugins.load()
+            reply = service.propose(session, model, objective, file_texts, index=index,
+                                    local_plugins=[plugin.metadata() for plugin in installed.values()], **options)
             summary, edits, destinations, suggested, command = project.parse_proposal(
-                reply, snapshots, root=folder, index=index
+                reply, snapshots, root=folder, index=index, local_plugins=installed,
             )
+            plugin_id = None
+            if isinstance(command, plugins.Plugin):
+                plugin_id, command = command.id, list(command.command)
             if command is not None:
                 command = commands.validate(command)
             snapshots.update(destinations)
-            return snapshots, summary, edits, suggested, command, {}
+            return snapshots, summary, edits, suggested, command, plugin_id, {}
 
         def show(response):
             self.pending_prompt = ""
@@ -1747,10 +1921,11 @@ class App:
                 self.show_thread()
                 self.status.set("Project task stopped.")
                 return
-            snapshots, summary, edits, suggested, command, moves = response
+            snapshots, summary, edits, suggested, command, plugin_id, moves = response
             messages = [("You", objective)] if new_message else []
             messages.append(("Assistant", summary))
             self.snapshots, self.edits, self.suggested, self.suggested_command = snapshots, edits, suggested, command
+            self.suggested_plugin = plugin_id
             self.moves = moves
             self.plan_id = uuid4().hex
             if task:
@@ -1854,7 +2029,13 @@ class App:
         self.prompt.focus_set()
 
     def approve_command(self):
+        heading = "Run command on this PC"
         try:
+            if self.suggested_plugin:
+                plugin = self.plugins.load().get(self.suggested_plugin)
+                if plugin is None or list(plugin.command) != self.suggested_command:
+                    raise ValueError("This plugin changed or was removed. Skip it and stage it again if installed.")
+                heading = "Run plugin: " + plugin.name
             argv = commands.resolve(self.suggested_command)
             for directory in (*reversed(self.project_folder.parents), self.project_folder):
                 project.inspect_path(directory, directory=True)
@@ -1865,19 +2046,19 @@ class App:
         thread = self.active_thread()
         formatted = json.dumps(argv, indent=2, ensure_ascii=False)
         if not messagebox.askyesno(
-            "Run command on this PC",
+            heading,
             "Run this command with your Windows account permissions?\n\n"
             "Working folder: {}\n{}\n\nReview the executable and every argument. "
             "The program can access files and the network under your account.".format(folder, formatted),
             parent=self.window,
         ):
             return
-        approved = self.suggested_command
-        self.suggested_command = None
+        approved = self.suggested_command, self.suggested_plugin
+        self.suggested_command = self.suggested_plugin = None
         if self.task_run:
             self.task_run.actions.append("Approved {}. No exit status was recorded yet.".format(Path(argv[0]).name))
         if not self.save_project():
-            self.suggested_command = approved
+            self.suggested_command, self.suggested_plugin = approved
             if self.task_run:
                 self.task_run.actions.pop()
             return
@@ -1918,7 +2099,7 @@ class App:
 
     def skip_command(self):
         name = self.suggested_command[0]
-        self.suggested_command = None
+        self.suggested_command = self.suggested_plugin = None
         self.status.set("Skipped " + name)
         self.update_controls()
         self.continue_task("User declined to run " + name)
@@ -2047,6 +2228,7 @@ class App:
                    style="Accent.TButton").pack(side="right")
         ttk.Button(panel, text="Cancel", command=dialog.destroy).pack(side="right", padx=6)
         dialog.bind("<Escape>", lambda event: dialog.destroy())
+        self.theme.refresh_widgets(dialog)
         dialog.grab_set()
 
     def apply_file_moves(self, moves):

@@ -1,4 +1,4 @@
-"""Persist the app registration and account labels, with tokens kept in memory."""
+"""Persist local settings and account labels, with tokens kept in memory."""
 
 import json
 import os
@@ -8,6 +8,17 @@ from pathlib import Path
 from uuid import uuid4
 
 from service import Account
+
+
+def write_json(path, data):
+    fd, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=path.stem + "-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as target:
+            json.dump(data, target, indent=2)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 class Settings:
@@ -22,6 +33,18 @@ class Settings:
             pass
         self.host_id = host_file.read_text(encoding="ascii").strip()
         self.accounts_file = self.directory / "accounts.json"
+        self.preferences_file = self.directory / "preferences.json"
+
+    def preferences(self):
+        try:
+            with self.preferences_file.open(encoding="utf-8") as source:
+                values = json.load(source)
+                return values if isinstance(values, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_preferences(self, values):
+        write_json(self.preferences_file, values)
 
     def accounts(self):
         try:
@@ -33,11 +56,4 @@ class Settings:
     def save_account(self, account):
         accounts = [item for item in self.accounts() if item.client_id != account.client_id]
         accounts.append(account)
-        fd, temporary = tempfile.mkstemp(dir=str(self.directory), prefix="accounts-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as target:
-                json.dump([asdict(item) for item in accounts], target, indent=2)
-            os.replace(temporary, self.accounts_file)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        write_json(self.accounts_file, [asdict(item) for item in accounts])

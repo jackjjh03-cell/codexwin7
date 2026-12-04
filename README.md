@@ -4,7 +4,7 @@ Project File Assistant is an independent desktop client for working in a local p
 
 ## Start
 
-1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.11.0.zip).
+1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.12.0.zip).
 2. On Windows 7 SP1, install [Python 3.8.10](https://www.python.org/downloads/release/python-3810/). Choose the installer that matches Windows, 32-bit or 64-bit. Keep Python Launcher and Tcl/Tk enabled.
 3. Double-click `Start.cmd`. On first launch it sets up a private environment using the libraries included in the release ZIP. A Git checkout downloads those libraries through pip.
 4. Click **Continue with ChatGPT** and finish the sign-in prompt in your browser. The app uses your eligible ChatGPT plan or credits.
@@ -17,6 +17,8 @@ Use **General chat** in the sidebar for questions, writing, or help with an atta
 
 Replies appear as they arrive. **Stop reply** keeps any text already received. When no answer has arrived, the prompt stays available to resend. Unsent text is saved locally by chat, including a new chat you haven't sent yet.
 
+Choose **Tools → Dark mode** to switch the desktop theme. The **Thinking** menu offers the selected model's supported levels, including Standard, Extended, and Extra High when available. **Auto** uses the model's default. Theme and thinking preferences are saved on this PC.
+
 The ChatGPT sign-in API supports a subset of ChatGPT features. Voice, image generation, and built-in computer use are outside this release.
 
 ## Work in a project
@@ -26,6 +28,10 @@ The ChatGPT sign-in API supports a subset of ChatGPT features. Voice, image gene
 - Review the exact command before running a build or test. It runs with your Windows account's permissions. **Output** shows it running and lets you select **Stop command**. Output stays on your PC unless you include it in a request.
 - Use **Tools → Search project** to find filenames and matching lines in UTF-8 files. Results stay local. Select the matching files you want to attach.
 - Use **Tools → Project changes (Git)** to see Git status and diffs. Git must already be installed and available on PATH.
+
+## Local plugins
+
+Use **Tools → Local plugins → Install JSON** and select `examples/python-tests.json` to add the bundled Python test command. Select a plugin and choose **Stage for review**, or ask the assistant to use it in a project chat. **Review plugin** shows the executable, arguments, and working folder before approval. A local manifest supplies `id`, `name`, `description`, and a `command` array containing the executable name and fixed arguments. Project requests share the installed plugin IDs, names, and descriptions with the model. The sign-in API does not expose your ChatGPT apps or connectors. [Sign-in API limits](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 
 ## Run a project task
 
@@ -55,7 +61,7 @@ Your conversations in this app are saved on this PC by account and project. **Se
 
 **Chat options** can copy the last reply or export the full transcript as Markdown or plain text. Exports contain messages and local action notes. They exclude unsent drafts and the contents of attached files.
 
-To bring in past ChatGPT chats, [export your ChatGPT data](https://help.openai.com/en/articles/7260999-how-do-i-export-my-chatgpt-history-and-data). Open a project and choose **Chat options → Import ChatGPT history**. Select the ZIP or a conversation JSON file, then pick chats to import. The app imports text from the active branch of each selected chat. Imported messages stay local unless you choose to include them under **Context**. ChatGPT account history does not sync automatically.
+The sign-in API does not expose current or past conversations from ChatGPT. To bring over past conversations, open **Chat options → How to export ChatGPT history**, request a data export, then choose **Import ChatGPT history** in General chat or a project. Select the ZIP or a conversation JSON file. The app imports text from the active branch of each selected chat. Imported messages stay local unless you choose to include them under **Context**. [ChatGPT export instructions](https://help.openai.com/en/articles/7260999-how-do-i-export-my-chatgpt-history-and-data)
 
 Model inference runs on OpenAI's servers. Selected file contents, prompts, and recent conversation context are sent to the API. This app works independently of Codex **Connect computer**.
 

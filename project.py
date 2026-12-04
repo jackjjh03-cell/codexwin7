@@ -303,7 +303,7 @@ def read_project(root, paths):
     return snapshots
 
 
-def parse_proposal(output, snapshots, root=None, index=()):
+def parse_proposal(output, snapshots, root=None, index=(), *, local_plugins=None):
     try:
         result = json.loads(output)
         summary, entries = result["summary"], result["edits"]
@@ -335,6 +335,11 @@ def parse_proposal(output, snapshots, root=None, index=()):
                 raise ValueError()
         requested = result.get("read", [])
         command = result.get("command")
+        plugin_id = result.get("plugin")
+        if plugin_id is not None:
+            if command is not None or not isinstance(plugin_id, str) or not local_plugins:
+                raise ValueError()
+            command = local_plugins[plugin_id]
         if (not isinstance(requested, list) or len(requested) > COUNT_LIMIT
                 or any(not isinstance(name, str) or name not in index for name in requested)):
             raise ValueError()

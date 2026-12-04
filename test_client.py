@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import time
@@ -20,10 +21,12 @@ import chat_files
 import chat_import
 import commands
 import desktop
+import plugins
 import project
 import service
 import workspace_state
 from conversations import GENERAL_CHAT, Conversations
+from settings import Settings
 
 
 class LocalEdits(unittest.TestCase):
@@ -106,7 +109,46 @@ class LocalEdits(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), b"external edit")
 
 
+class LocalPlugins(unittest.TestCase):
+    def test_fixed_command_is_installed_and_uninstalled(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            source = Path(__file__).parent / "examples" / "python-tests.json"
+            registry = plugins.Registry(folder)
+            plugin = registry.install(source)
+            self.assertEqual(plugins.Registry(folder).load(), {plugin.id: plugin})
+            self.assertNotIn("command", plugin.metadata())
+            with self.assertRaisesRegex(ValueError, "already installed"):
+                registry.install(source)
+            registry.remove(plugin.id)
+            self.assertEqual(registry.load(), {})
+
+    def test_proposal_resolves_only_the_installed_plugin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            plugin = plugins.Plugin("tests", "Tests", "Run project tests", ("python", "-m", "unittest"))
+            installed = {plugin.id: plugin}
+            proposal = {"summary": "Run tests", "edits": [], "plugin": "tests"}
+            result = project.parse_proposal(json.dumps(proposal), {}, folder, local_plugins=installed)
+            self.assertEqual(result[-1].command, ("python", "-m", "unittest"))
+            for fields in ({"plugin": "uninstalled"}, {"command": ["different-command"]}):
+                with self.assertRaisesRegex(ValueError, "invalid proposal"):
+                    project.parse_proposal(json.dumps(dict(proposal, **fields)), {}, folder, local_plugins=installed)
+
+    def test_manifest_requires_fixed_arguments_and_an_executable_name(self):
+        manifest = {"id": "tests", "name": "Test", "description": "Run tests", "command": ["python"]}
+        for fields in ({"command": "python -m unittest"}, {"command": ["../python"]}, {"id": "../test"}):
+            with self.assertRaises(ValueError):
+                plugins.parse_manifest(dict(manifest, **fields))
+
+
 class Workflows(unittest.TestCase):
+    def test_theme_and_thinking_preferences_survive_restart(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"LOCALAPPDATA": temporary}):
+            settings = Settings()
+            self.assertEqual(settings.preferences(), {})
+            settings.save_preferences({"dark_mode": True, "thinking": "xhigh"})
+            self.assertEqual(Settings().preferences(), {"dark_mode": True, "thinking": "xhigh"})
     def test_conversations_persist_and_are_scoped_to_account_and_folder(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -569,6 +611,22 @@ class ModelRequest(unittest.TestCase):
         with patch.object(service, "request", return_value=io.BytesIO(b"")):
             with self.assertRaisesRegex(service.ServiceError, "before completion"):
                 service.propose(self.session, "test-model", "edit", {"a": "text"})
+
+    def test_thinking_effort_is_used_for_chat_and_project_requests(self):
+        with patch.object(service, "stream_response", return_value="Answer") as stream:
+            service.chat(self.session, "gpt-6.2-sol", "Question", effort="xhigh")
+            self.assertEqual(stream.call_args.args[1]["reasoning"], {"effort": "xhigh"})
+            plugin = {"id": "tests", "name": "Tests", "description": "Run project tests"}
+            service.propose(self.session, "gpt-6.1-sol", "Edit", {}, effort="high", local_plugins=[plugin])
+            body = stream.call_args.args[1]
+            self.assertEqual(body["reasoning"], {"effort": "high"})
+            self.assertEqual(json.loads(body["input"][0]["content"])["local_plugins"], [plugin])
+            service.chat(self.session, "test-model", "Question", effort="auto")
+            self.assertNotIn("reasoning", stream.call_args.args[1])
+            with self.assertRaisesRegex(service.ServiceError, "unavailable"):
+                service.chat(self.session, "gpt-6.2-sol", "Question", effort="none")
+        self.assertEqual(service.thinking_levels("test-model"), ("auto",))
+        self.assertIn("none", service.thinking_levels("gpt-6.1-terra"))
 
     def test_task_followup_sends_local_results_without_command_output_by_default(self):
         response = io.BytesIO(b'data: {"type":"response.completed"}\n\n')
