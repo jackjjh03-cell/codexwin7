@@ -4,7 +4,7 @@ Project File Assistant is an independent desktop client for working in a local p
 
 ## Start
 
-1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.12.0.zip).
+1. Download and extract the [Windows ZIP](https://raw.githubusercontent.com/jackjjh03-cell/codexwin7/downloads/codexwin7-windows-v0.13.0.zip).
 2. On Windows 7 SP1, install [Python 3.8.10](https://www.python.org/downloads/release/python-3810/). Choose the installer that matches Windows, 32-bit or 64-bit. Keep Python Launcher and Tcl/Tk enabled.
 3. Double-click `Start.cmd`. On first launch it sets up a private environment using the libraries included in the release ZIP. A Git checkout downloads those libraries through pip.
 4. Click **Continue with ChatGPT** and finish the sign-in prompt in your browser. The app uses your eligible ChatGPT plan or credits.
@@ -20,6 +20,12 @@ Replies appear as they arrive. **Stop reply** keeps any text already received. W
 Choose **Tools → Dark mode** to switch the desktop theme. The **Thinking** menu offers the selected model's supported levels, including Standard, Extended, and Extra High when available. **Auto** uses the model's default. Theme and thinking preferences are saved on this PC.
 
 The ChatGPT sign-in API supports a subset of ChatGPT features. Voice, image generation, and built-in computer use are outside this release.
+
+## GitHub and web research
+
+- Open **Tools → Connect GitHub**, enter `owner/repository` or the repository URL, then ask about it in **General chat**. The assistant can read directories and text files on the default branch, and look up recent issues or pull requests. Code search and private repositories require a GitHub token. For a private repository, create a fine-grained token for the selected repository with **Contents**, **Issues**, and **Pull requests** read access as needed. The client sends the token only to GitHub and keeps it in memory. Enable **Context → Use GitHub repository** again to use the same repository in another chat. [GitHub token setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+- Select **Research** in General chat and ask a question that needs several sources. The client uses web search with research instructions and shows a report with clickable citations. With Thinking set to **Auto**, Research uses **Extra High** when supported by the selected model. Your account and model must support web search.
+- **Tools → Open ChatGPT in browser** opens the official site for your installed apps and official Deep Research. The desktop client uses its own repository connection and web research. Choose GitHub or web search for each request. [Sign-in API limits](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 
 ## Work in a project
 

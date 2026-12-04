@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import queue
+import re
 import sqlite3
 import sys
 import tempfile
@@ -20,6 +21,7 @@ import chat_import
 import chat_files
 import commands
 import desktop
+import github_source
 import plugins
 import project
 import service
@@ -27,6 +29,8 @@ import workspace_state
 from conversations import GENERAL_CHAT, Conversations
 from settings import Settings
 from ui_theme import Theme
+
+SOURCE_LINK = re.compile(r"https?://[^\s<>\[\]{}]+")
 
 
 @dataclass
@@ -94,6 +98,9 @@ class App:
         self.share_index = tk.BooleanVar(value=False)
         self.share_output = tk.BooleanVar(value=False)
         self.search_web = tk.BooleanVar(value=False)
+        self.research_web = tk.BooleanVar(value=False)
+        self.share_github = tk.BooleanVar(value=False)
+        self.github_repository = None
         self.session = None
         self.accounts = {}
         self.model_ids = {}
@@ -228,6 +235,11 @@ class App:
         self.tools_menu.add_separator()
         self.tools_menu.add_checkbutton(label="Dark mode", variable=self.dark_mode, command=self.toggle_theme)
         self.tools_menu.add_command(label="Local plugins...", command=self.open_plugins)
+        self.tools_menu.add_separator()
+        self.tools_menu.add_command(label="Connect GitHub...", command=self.connect_github)
+        self.tools_menu.add_command(label="Open ChatGPT in browser", command=lambda: webbrowser.open(
+            "https://chatgpt.com/"
+        ))
         self.model = ttk.Combobox(header, state="readonly", width=18)
         self.model.set("Choose a model")
         self.model.pack(side="right")
@@ -293,6 +305,9 @@ class App:
         self.transcript.tag_configure("user", lmargin1=16, lmargin2=16, rmargin=14)
         self.transcript.tag_configure("assistant", lmargin1=16, lmargin2=16, rmargin=14)
         self.transcript.tag_configure("activity", lmargin1=16, lmargin2=16, rmargin=14)
+        self.transcript.tag_bind("source_link", "<ButtonRelease-1>", self.open_reply_link)
+        self.transcript.tag_bind("source_link", "<Enter>", lambda event: self.transcript.configure(cursor="hand2"))
+        self.transcript.tag_bind("source_link", "<Leave>", lambda event: self.transcript.configure(cursor="xterm"))
         self.welcome = ttk.Frame(message_area)
         self.welcome_title = tk.StringVar()
         self.welcome_hint = tk.StringVar()
@@ -424,7 +439,9 @@ class App:
         self.search_tree.bind("<<TreeviewSelect>>", lambda event: self.update_controls())
 
     def build_composer(self, body):
-        self.composer = ttk.Frame(body)
+        footer = ttk.Frame(body)
+        footer.pack(side="bottom", fill="x", before=self.tabs)
+        self.composer = ttk.Frame(footer)
         self.composer.pack(fill="x", pady=(7, 0))
         self.context_text = tk.StringVar(value="")
         self.context_label = ttk.Label(self.composer, textvariable=self.context_text, style="Muted.TLabel",
@@ -453,25 +470,36 @@ class App:
         self.context_menu.add_command(label="View attached files...", command=self.show_attached_files)
         self.context_menu.add_command(label="Clear attached files", command=self.clear_and_save_files)
         self.context_menu.add_separator()
-        self.context_menu.add_checkbutton(label="Search the web", variable=self.search_web)
+        self.context_menu.add_checkbutton(label="Search the web", variable=self.search_web,
+                                          command=lambda: self.select_chat_source(self.search_web))
+        self.context_menu.add_checkbutton(label="Use GitHub repository", variable=self.share_github,
+                                          command=lambda: self.select_chat_source(self.share_github))
         self.submit = ttk.Button(row, text="Send", style="Accent.TButton", command=self.submit_edit)
         self.submit.pack(side="right")
         self.stop_reply_button = ttk.Button(row, text="Stop reply", command=self.stop_reply)
         self.task_checkbox = ttk.Checkbutton(row, text="Project task", variable=self.task_mode,
                                             command=self.toggle_task_mode)
-        self.task_checkbox.pack(side="left", padx=(0, 5))
+        self.research_checkbox = ttk.Checkbutton(row, text="Research", variable=self.research_web,
+                                                 command=lambda: self.select_chat_source(self.research_web))
         self.continue_button = ttk.Button(row, text="Continue task", style="Accent.TButton",
                                           command=self.resume_task)
         self.stop_button = ttk.Button(row, text="Stop task", command=self.stop_task)
 
         self.status = tk.StringVar(value="Sign in to chat or work on a project.")
-        ttk.Label(body, textvariable=self.status, wraplength=495, justify="left",
+        ttk.Label(footer, textvariable=self.status, wraplength=495, justify="left",
                   style="Muted.TLabel").pack(fill="x", pady=(7, 0))
         self.prompt.bind("<Return>", self.send_shortcut)
         self.prompt.bind("<Control-Return>", self.send_shortcut)
         self.prompt.bind("<Shift-Return>", self.newline_shortcut)
-        for option in (self.share_index, self.share_output, self.share_import, self.search_web):
+        for option in (self.share_index, self.share_output, self.share_import,
+                       self.search_web, self.research_web, self.share_github):
             option.trace_add("write", self.refresh_context)
+
+    def select_chat_source(self, selected):
+        if selected.get():
+            for option in (self.search_web, self.research_web, self.share_github):
+                if option is not selected:
+                    option.set(False)
 
     @staticmethod
     def popup_menu(button):
@@ -604,6 +632,7 @@ class App:
             (self.context_button, chat_ready),
             (self.submit, chat_ready and self.task_run is None),
             (self.task_checkbox, ready and self.task_run is None),
+            (self.research_checkbox, chat_ready and not has_project),
             (self.apply, bool(self.edits or self.moves) and signed_in and not self.busy),
             (self.skip_edit, bool(self.edits or self.moves) and signed_in and not self.busy),
             (self.undo, ready and bool(self.undo_rows)),
@@ -640,12 +669,14 @@ class App:
         for entry in (5, 6):
             self.tools_menu.entryconfigure(entry, state="normal" if desktop_ready else "disabled")
         self.tools_menu.entryconfigure(7, state="normal" if has_project and not self.busy else "disabled")
+        self.tools_menu.entryconfigure("Connect GitHub...", state="normal" if chat_ready else "disabled")
         self.context_menu.entryconfigure(0, state="normal" if has_project else "disabled")
         self.context_menu.entryconfigure(1, state="normal" if self.command_output and not self.organize_mode else "disabled")
         self.context_menu.entryconfigure(2, state="normal" if self.imported_thread and not self.organize_mode else "disabled")
         self.context_menu.entryconfigure(4, state="normal" if self.files else "disabled")
         self.context_menu.entryconfigure(5, state="normal" if self.files else "disabled")
         self.context_menu.entryconfigure(7, state="normal" if not has_project else "disabled")
+        self.context_menu.entryconfigure(8, state="normal" if self.github_repository and not has_project else "disabled")
         self.skip_action_menu.entryconfigure(0, state="normal" if self.suggested else "disabled")
         self.skip_action_menu.entryconfigure(1, state="normal" if self.suggested_command is not None else "disabled")
         pending = len(self.edits) + len(self.moves) + bool(self.suggested) + bool(self.suggested_command)
@@ -684,6 +715,11 @@ class App:
         self.update_controls()
 
     def update_task_controls(self):
+        visible = self.task_checkbox if self.project_folder else self.research_checkbox
+        hidden = self.research_checkbox if self.project_folder else self.task_checkbox
+        hidden.pack_forget()
+        if not visible.winfo_manager():
+            visible.pack(side="left", padx=(0, 5), after=self.context_button)
         if self.task_run:
             self.submit.pack_forget()
             self.stop_reply_button.pack_forget()
@@ -737,8 +773,13 @@ class App:
             labels.append("Command output included")
         if self.share_import.get():
             labels.append("Imported messages included")
-        if not self.project_folder and self.search_web.get():
-            labels.append("Web search on")
+        if not self.project_folder:
+            if self.research_web.get():
+                labels.append("Multi-source web research")
+            elif self.search_web.get():
+                labels.append("Web search on")
+            if self.share_github.get() and self.github_repository:
+                labels.append("GitHub: " + self.github_repository.name)
         self.context_text.set("  |  ".join(labels))
         if labels:
             if not self.context_label.winfo_manager():
@@ -849,6 +890,8 @@ class App:
             self.load_accounts(self.session.account)
             if not old_session or old_session.account.client_id != self.session.account.client_id:
                 self.history_scope = None
+                self.github_repository = None
+                self.share_github.set(False)
                 self.clear_files()
                 self.show_chat_matches([])
                 self.chat_query.set("")
@@ -869,6 +912,8 @@ class App:
     def logout(self):
         session = self.session
         self.session = None
+        self.github_repository = None
+        self.share_github.set(False)
         self.model_ids.clear()
         self.model.set("")
         self.model["values"] = ()
@@ -1041,8 +1086,9 @@ class App:
         self.share_output.set(False)
         self.share_import.set(False)
         self.files = []
-        if not self.project_folder:
-            self.search_web.set(False)
+        self.search_web.set(False)
+        self.research_web.set(False)
+        self.share_github.set(False)
         self.imported_thread = self.conversations.is_imported(self.selected_thread)
         self.restore_project()
         self.set_text(self.terminal, "")
@@ -1112,9 +1158,28 @@ class App:
         chunks = []
         for _, role, text in rows:
             align = "user" if role == "You" else "assistant" if role == "Assistant" else "activity"
-            chunks.extend((role + "\n", ("speaker", align), text + "\n", ("message", align)))
+            tags = ("message", align)
+            chunks.extend((role + "\n", ("speaker", align)))
+            cursor = 0
+            if role == "Assistant":
+                for match in SOURCE_LINK.finditer(text):
+                    link = match.group().rstrip(".,;!?")
+                    unmatched = link.count(")") - link.count("(")
+                    trailing = len(link) - len(link.rstrip(")"))
+                    if unmatched > 0 and trailing:
+                        link = link[:-min(unmatched, trailing)]
+                    chunks.extend((text[cursor:match.start()], tags, link, (*tags, "source_link")))
+                    cursor = match.start() + len(link)
+            chunks.extend((text[cursor:] + "\n", tags))
         if chunks:
             self.transcript.insert(position, *chunks)
+
+    def open_reply_link(self, event):
+        widget = self.transcript
+        index = widget.index("@{},{}".format(event.x, event.y))
+        link = widget.tag_prevrange("source_link", index + " + 1 chars")
+        if link and widget.compare(index, "<", link[1]) and widget.compare(index, ">=", link[0]):
+            webbrowser.open(widget.get(*link))
 
     def write_history(self, rows, anchor, query):
         index = next((i for i, row in enumerate(rows) if row[0] == anchor), None)
@@ -1478,6 +1543,66 @@ class App:
     def open_in_explorer(self):
         self.launch_desktop_item(self.project_folder)
 
+    def connect_github(self):
+        dialog = tk.Toplevel(self.window)
+        dialog.title("Connect GitHub")
+        dialog.transient(self.window)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=15)
+        panel.pack(fill="both", expand=True)
+        old = self.github_repository
+        name = tk.StringVar(value=old.name if old else "")
+        token = tk.StringVar(value=old.token if old else "")
+        hint = tk.StringVar()
+        ttk.Label(panel, text="Repository URL or owner/repository").pack(anchor="w")
+        name_entry = ttk.Entry(panel, textvariable=name, width=49)
+        name_entry.pack(fill="x", pady=(3, 10))
+        ttk.Label(panel, text="Personal access token for code search or private access").pack(anchor="w")
+        ttk.Entry(panel, textvariable=token, show="*").pack(fill="x", pady=(3, 6))
+        ttk.Label(panel, text="Public repositories work with a blank token. The token stays in memory. "
+                  "When GitHub is enabled in General chat, the model can read the selected repository.",
+                  wraplength=405, justify="left").pack(anchor="w")
+        ttk.Button(panel, text="Create a read-only token…", command=lambda: webbrowser.open(
+            "https://github.com/settings/personal-access-tokens/new"
+        )).pack(anchor="w", pady=(6, 0))
+        ttk.Label(panel, textvariable=hint, wraplength=405, style="Muted.TLabel").pack(anchor="w", pady=5)
+
+        def connect():
+            try:
+                repository = github_source.Repository(name.get(), token.get().strip())
+            except ValueError as error:
+                hint.set(str(error))
+                return
+            dialog.destroy()
+
+            def verified(_):
+                self.github_repository = repository
+                if not self.project_folder:
+                    self.share_github.set(True)
+                    self.select_chat_source(self.share_github)
+                self.status.set("Connected to {}. Use GitHub in General chat.".format(repository.name))
+
+            self.work("Checking GitHub repository access…", repository.verify, verified)
+
+        def disconnect():
+            self.github_repository = None
+            self.share_github.set(False)
+            dialog.destroy()
+            self.status.set("GitHub disconnected.")
+            self.update_controls()
+
+        actions = ttk.Frame(panel)
+        actions.pack(fill="x", pady=(5, 0))
+        if old:
+            ttk.Button(actions, text="Disconnect", command=disconnect).pack(side="left")
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(actions, text="Connect", style="Accent.TButton", command=connect).pack(side="right", padx=6)
+        dialog.bind("<Return>", lambda event: connect())
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        self.theme.refresh_widgets(dialog)
+        dialog.grab_set()
+        name_entry.focus_set()
+
     def open_plugins(self):
         try:
             installed = self.plugins.load()
@@ -1739,7 +1864,9 @@ class App:
         model = self.model_ids[self.model.get()]
         try:
             if not self.active_thread():
-                attachments, search = self.files, self.search_web.get()
+                attachments = self.files
+                source_options = (self.search_web, self.research_web, self.share_github)
+                source_values = [option.get() for option in source_options]
                 draft = self.prompt.get("1.0", "end-1c")
                 thread = self.conversations.create(
                     self.session.account.client_id, self.conversation_scope(), objective.splitlines()[0][:80],
@@ -1750,7 +1877,8 @@ class App:
                     self.organization_thread = thread
                 self.load_threads(thread)
                 self.files = attachments
-                self.search_web.set(search)
+                for option, value in zip(source_options, source_values):
+                    option.set(value)
             else:
                 self.flush_draft()
         except sqlite3.Error as error:
@@ -1772,6 +1900,8 @@ class App:
             return
         session, paths, search = self.session, list(self.files), self.search_web.get()
         effort = self.selected_effort()
+        research = self.research_web.get()
+        repository = self.github_repository if self.share_github.get() else None
         reply = LiveReply(thread, message)
 
         def run():
@@ -1781,6 +1911,8 @@ class App:
                 answer = service.chat(
                     session, model, message, history=history, attachments=attachments, search=search,
                     on_delta=lambda text: reply.events.put(("delta", text)), cancelled=reply.cancelled, effort=effort,
+                    research=research, github=repository,
+                    on_progress=lambda text: reply.events.put(("progress", text)),
                 )
                 reply.events.put(("done", answer))
             except Exception as error:
@@ -1791,7 +1923,12 @@ class App:
         self.pending_prompt = message
         self.tabs.select(self.chat_tab)
         self.show_thread()
-        self.status.set("Waiting for a response…")
+        activity = "Waiting for a response…"
+        if research:
+            activity = "Preparing web research…"
+        elif repository:
+            activity = "Preparing GitHub request…"
+        self.status.set(activity)
         self.update_controls()
         threading.Thread(target=run, daemon=True).start()
 
@@ -1807,6 +1944,8 @@ class App:
                 break
             if kind == "delta":
                 deltas.append(value)
+            elif kind == "progress":
+                self.status.set(value)
             elif kind == "done":
                 self.finish_reply(reply, value, "Response received.")
                 return

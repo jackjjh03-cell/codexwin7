@@ -21,6 +21,7 @@ import chat_files
 import chat_import
 import commands
 import desktop
+import github_source
 import plugins
 import project
 import service
@@ -140,6 +141,43 @@ class LocalPlugins(unittest.TestCase):
         for fields in ({"command": "python -m unittest"}, {"command": ["../python"]}, {"id": "../test"}):
             with self.assertRaises(ValueError):
                 plugins.parse_manifest(dict(manifest, **fields))
+
+
+class GitHubSource(unittest.TestCase):
+    def test_connects_and_reads_a_selected_repository_with_github_only_credentials(self):
+        repository = github_source.Repository("https://github.com/example/project.git", "fixture_token")
+        contents = {"type": "file", "encoding": "base64", "content": "SGVsbG8=",
+                    "html_url": "https://github.com/example/project/blob/main/docs/quick%20start.md"}
+        response = io.BytesIO(json.dumps(contents).encode("utf-8"))
+        with patch.object(github_source.OPENER, "open", return_value=response) as opened:
+            file = repository.contents("docs/quick start.md")
+        request = opened.call_args.args[0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.full_url, "https://api.github.com/repos/example/project/contents/docs/quick%20start.md")
+        self.assertEqual(request.get_header("Authorization"), "Bearer fixture_token")
+        self.assertEqual(file["text"], "Hello")
+        self.assertNotIn("fixture_token", repr(repository))
+        with patch.object(github_source.OPENER, "open") as opened:
+            for wrong in ("../secret", "//elsewhere", "a/../b", "docs\\other"):
+                with self.assertRaises(ValueError):
+                    repository.contents(wrong)
+            opened.assert_not_called()
+        with self.assertRaises(ValueError):
+            github_source.Repository("https://github.com@elsewhere.test/example/project")
+
+    def test_code_search_enforces_repo_scope_and_requires_authentication(self):
+        repository = github_source.Repository("example/project", "fixture_token")
+        response = io.BytesIO(json.dumps({"items": [
+            {"repository": {"full_name": "example/project"}, "path": "app.py", "html_url": "https://github.com/1"},
+            {"repository": {"full_name": "other/project"}, "path": "unsafe.py", "html_url": "https://github.com/2"},
+        ]}).encode("utf-8"))
+        with patch.object(github_source.OPENER, "open", return_value=response) as opened:
+            result = repository.search("startup timeout")
+        query = parse_qs(urlsplit(opened.call_args.args[0].full_url).query)
+        self.assertEqual(query["q"], ['"startup timeout" repo:example/project'])
+        self.assertEqual(result["matches"], [{"path": "app.py", "url": "https://github.com/1"}])
+        with self.assertRaisesRegex(ValueError, "requires a token"):
+            github_source.Repository("example/project").search("timeout")
 
 
 class Workflows(unittest.TestCase):
@@ -627,6 +665,56 @@ class ModelRequest(unittest.TestCase):
                 service.chat(self.session, "gpt-6.2-sol", "Question", effort="none")
         self.assertEqual(service.thinking_levels("test-model"), ("auto",))
         self.assertIn("none", service.thinking_levels("gpt-6.1-terra"))
+
+    def test_research_requires_web_search_and_keeps_progress_and_citations(self):
+        events = [
+            {"type": "response.web_search_call.searching"},
+            {"type": "response.output_text.delta", "delta": "Research report"},
+            {"type": "response.completed", "response": {"output": [
+                {"type": "message", "content": [{"annotations": [
+                    {"type": "url_citation", "title": "Primary source", "url": "https://example.com/reference"},
+                ]}]},
+            ]}},
+        ]
+        progress = []
+        stream = io.BytesIO("".join("data: " + json.dumps(event) + "\n\n" for event in events).encode("utf-8"))
+        with patch.object(service, "request", return_value=stream) as request:
+            reply = service.chat(self.session, "gpt-6.2-sol", "Research this", research=True,
+                                 on_progress=progress.append)
+        body = request.call_args.kwargs["body"]
+        self.assertEqual(body["tool_choice"], "required")
+        self.assertEqual(body["tools"], [{"type": "web_search"}])
+        self.assertEqual(body["reasoning"], {"effort": "xhigh"})
+        self.assertTrue(progress)
+        self.assertIn("Primary source  https://example.com/reference", reply)
+
+    def test_github_tool_result_is_replayed_without_sending_github_credentials(self):
+        github = github_source.Repository("example/project", "github_pat_fixture")
+        call = {"type": "function_call", "namespace": "github", "name": "repository_contents", "call_id": "c1",
+                "arguments": '{"path":"README.md"}'}
+        reasoning = {"type": "reasoning", "id": "r1", "summary": [], "encrypted_content": "fixture"}
+        payloads = []
+
+        def response(session, body, **options):
+            payloads.append(json.loads(json.dumps(body)))
+            if len(payloads) == 1:
+                return "", {"output": [reasoning, call]}
+            return "The README describes the project.", {"output": []}
+
+        with patch.object(service, "read_response", side_effect=response), patch.object(
+            github_source.Repository, "contents", return_value={"text": "A project"}
+        ) as contents:
+            reply = service.chat(self.session, "gpt-6.2-sol", "Read the README", github=github)
+        contents.assert_called_once_with("README.md")
+        self.assertIn("README", reply)
+        self.assertEqual(payloads[0]["tools"][0]["name"], "github")
+        self.assertFalse(payloads[0]["store"])
+        self.assertNotIn(github.token, json.dumps(payloads))
+        self.assertEqual(payloads[1]["input"][-3:], [reasoning, call, {
+            "type": "function_call_output", "call_id": "c1", "output": '{"text": "A project"}',
+        }])
+        with self.assertRaisesRegex(service.ServiceError, "GitHub or web search"):
+            service.chat(self.session, "gpt-6.2-sol", "Search", research=True, github=github)
 
     def test_task_followup_sends_local_results_without_command_output_by_default(self):
         response = io.BytesIO(b'data: {"type":"response.completed"}\n\n')

@@ -96,6 +96,7 @@ class Theme:
     def style_overlays(self, transcript, diff):
         c = self.colors
         transcript.tag_configure("speaker", foreground=c["link"])
+        transcript.tag_configure("source_link", foreground=c["link"], underline=True)
         transcript.tag_configure("activity", foreground=c["muted"])
         transcript.tag_configure("user", background=c["hover"])
         transcript.tag_configure("search_hit", background=c["mark"], foreground=c["mark_text"])
